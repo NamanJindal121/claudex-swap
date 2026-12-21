@@ -1051,6 +1051,79 @@ class TestDashboard:
             await pilot.press("k")
             assert menu.index == 0
 
+    @pytest.mark.parametrize("watch", [False, True])
+    async def test_codex_rows_follow_claude_and_switch_independently(self, tmp_path, monkeypatch, watch):
+        from textual.widgets import ListView
+
+        from claude_swap.codex.store import Store
+        from claude_swap.tui.widgets import AccountCard, AccountItem, AccountsPanel, CodexItem
+        from claude_swap.usage_bars import BAR_FILLED
+
+        monkeypatch.setattr("claude_swap.codex.views.fetch_usage", lambda _: {
+            "state": "ok", "windows": [
+                {"usedPercent": 32, "seconds": 18000, "resetAt": None},
+                {"usedPercent": 65, "seconds": 604800, "resetAt": None},
+            ],
+        })
+        store = Store()
+        store.home.mkdir(exist_ok=True)
+        (store.home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "dummy"}))
+        account = store.add("work")
+        selected = []
+
+        def switch(self, number, *, expected):
+            selected.append((number, expected))
+            return account
+
+        monkeypatch.setattr(Store, "switch", switch)
+        monkeypatch.setattr("claude_swap.codex.daemon.running", lambda: False)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            assert panel.index("Claude Code") < panel.index("Codex") < panel.index("work")
+            assert panel.split("Codex", 1)[1].count(BAR_FILLED) > 0
+            if watch:
+                await pilot.press("w")
+            await pilot.press("s")
+            await pilot.pause()
+            items = app.screen.query_one("#accounts", ListView).children
+            assert [type(item) for item in items] == [AccountItem, CodexItem]
+            card = items[1].query_one(AccountCard).render().plain
+            assert "[Codex]" in card and BAR_FILLED in card
+            assert "32%" in card and "65%" in card
+            await pilot.press("down", "enter")
+            await settle(pilot)
+            assert selected == [("1", account.uid)]
+            assert not fake.calls
+
+    @pytest.mark.parametrize("answer", ["y", "n"])
+    async def test_codex_restart_confirmation(self, tmp_path, monkeypatch, answer):
+        from claude_swap.codex import daemon
+        from claude_swap.codex.store import Store
+        from claude_swap.tui.modals import ConfirmModal
+
+        store = Store()
+        store.home.mkdir(exist_ok=True)
+        (store.home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "dummy"}))
+        account = store.add("work")
+        restarted = []
+        monkeypatch.setattr(daemon, "running", lambda: True)
+        monkeypatch.setattr(daemon, "restart", restarted.append)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("s", "down", "enter")
+            await settle(pilot)
+            assert isinstance(app.screen, ConfirmModal)
+            assert not restarted
+            await pilot.press(answer)
+            await settle(pilot)
+            assert restarted == ([account.uid] if answer == "y" else [])
+            assert not fake.calls
+
     async def test_s_opens_switch_screen_and_enter_switches(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path

@@ -15,9 +15,10 @@ from rich.text import Text
 from textual.widgets import ListItem, Static
 
 from claude_swap import oauth, pace, subscription
+from claude_swap.codex import views as codex_views
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
-from claude_swap.models import AccountSnapshot
-from claude_swap.oauth import FIVE_HOUR_LABEL
+from claude_swap.models import AccountSnapshot, org_tag_shown
+from claude_swap.usage_rows import quota_windows
 from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
@@ -113,26 +114,24 @@ def usage_rows(
         suffix = f"{reset}  {amounts}" if reset else amounts
         suffix_full = f"{reset_full}  {amounts}" if reset_full else amounts
         rows.append(("$$", float(spend["pct"]), suffix, suffix_full))
-    for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
-        window = last_good.get(key)
-        if window:
-            if oauth.window_reset_passed(window, now):
-                rows.append((label, None, *_passed_reset_parts(window, now)))
-                continue
-            reset, reset_full = _reset_parts(window, now)
-            suffix, suffix_full = reset or "", reset_full or ""
-            if key == "seven_day":
-                marker = _pace_suffix(window, fetched_at)
-                if marker:
-                    suffix = f"{suffix}  {marker}" if suffix else marker
-                    suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
-            pct = window.get("pct")
-            rows.append((
-                label,
-                float(pct) if isinstance(pct, (int, float)) else None,
-                suffix,
-                suffix_full,
-            ))
+    for label, window in quota_windows(last_good):
+        if oauth.window_reset_passed(window, now):
+            rows.append((label, None, *_passed_reset_parts(window, now)))
+            continue
+        reset, reset_full = _reset_parts(window, now)
+        suffix, suffix_full = reset or "", reset_full or ""
+        if label == "7d":
+            marker = _pace_suffix(window, fetched_at)
+            if marker:
+                suffix = f"{suffix}  {marker}" if suffix else marker
+                suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
+        pct = window.get("pct")
+        rows.append((
+            label,
+            float(pct) if isinstance(pct, (int, float)) else None,
+            suffix,
+            suffix_full,
+        ))
     for window in last_good.get("scoped") or []:
         if oauth.window_reset_passed(window, now):
             rows.append((window["name"], None, *_passed_reset_parts(window, now)))
@@ -383,10 +382,7 @@ def mini_account_text(
     fetched_at = acc.usage.fetched_at
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     parts = 0
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        window = last_good.get(key) if isinstance(last_good, dict) else None
-        if not window:
-            continue
+    for label, window in quota_windows(last_good if isinstance(last_good, dict) else {}):
         if parts:
             text.append(" · ", style=palette.track)
         if not isinstance(
@@ -405,7 +401,7 @@ def mini_account_text(
             reset = data.reset_text(window, now)
             if reset:
                 text.append(f" ({reset})", style=palette.muted)
-        elif key == "seven_day":
+        elif label == "7d":
             result = pace.compute_pace(window, fetched_at=fetched_at)
             if result and result.ahead:
                 text.append(" (ahead)", style=palette.sev_warn)
@@ -438,9 +434,28 @@ class AccountsPanel(Static):
 
     def on_mount(self) -> None:
         self.watch(self.app, "snapshot", lambda _snap: self.refresh(layout=True))
+        self.watch(self.app, "codex_view", lambda _view: self.refresh(layout=True))
         self.watch(self.app, "theme", lambda _t: self.refresh(layout=True))
 
     def render(self) -> Text:
+        claude = self._claude_panel()
+        view = self.app.codex_view
+        if not self._show_minis or not view:
+            return claude
+        result = Text.assemble(("Claude Code\n", "bold"), claude, ("\n\nCodex", "bold"))
+        if view.get("error"):
+            result.append("\n" + view["error"], style="dim")
+        if view.get("warning"):
+            result.append("\n" + view["warning"], style="dim")
+        accounts = tuple(codex_views.card(row) for row in view["accounts"])
+        if accounts:
+            result.append("\n")
+            result.append(self._account_panel(accounts, codex=True))
+        elif not view.get("error"):
+            result.append("\nNo managed Codex accounts.", style="dim")
+        return result
+
+    def _claude_panel(self) -> Text:
         app: "CswapApp" = self.app  # type: ignore[assignment]
         palette = Palette.from_theme(app.current_theme)
         snap = app.snapshot
@@ -453,19 +468,31 @@ class AccountsPanel(Static):
                 "current Claude Code login, or use a setup-token / API key.",
                 style=palette.muted,
             )
+        return self._account_panel(snap.accounts)
+
+    def _account_panel(self, accounts: tuple[AccountSnapshot, ...], *, codex: bool = False) -> Text:
+        app: "CswapApp" = self.app  # type: ignore[assignment]
+        palette = Palette.from_theme(app.current_theme)
+        emails = [acc.email for acc in accounts]
+
+        def show_tag(acc: AccountSnapshot) -> bool:
+            if codex:
+                return bool(acc.org_name) and org_tag_shown(app.org_tag, acc.email, emails)
+            return app.tag_shown(acc)
+
         now = time.time()
         panel_width = self.size.width or 80
         width = panel_width - 2
         # One login-note form for all the minis, so the rows that carry one
         # read alike; the card's header also carries the plan and age, so it
         # fits its own.
-        inactive = [acc for acc in snap.accounts if not acc.is_active and self._show_minis]
+        inactive = [acc for acc in accounts if not acc.is_active and self._show_minis]
         minis = iter(
             fit_login(
                 lambda login: [
                     mini_account_text(
                         acc, now, palette=palette, login=login,
-                        show_tag=app.tag_shown(acc),
+                        show_tag=show_tag(acc),
                     )
                     for acc in inactive
                 ],
@@ -473,13 +500,13 @@ class AccountsPanel(Static):
             )
         )
         blocks: list[Text] = []
-        for acc in snap.accounts:
+        for acc in accounts:
             if acc.is_active:
                 blocks.append(
                     fitted_card_text(
-                        acc, width, panel_width, threshold=app.threshold_pct,
-                        weekly_threshold=app.weekly_threshold_pct, now=now,
-                        palette=palette, show_tag=app.tag_shown(acc),
+                        acc, width, panel_width, threshold=None if codex else app.threshold_pct,
+                        weekly_threshold=None if codex else app.weekly_threshold_pct, now=now,
+                        palette=palette, show_tag=show_tag(acc),
                     )
                 )
             elif self._show_minis:
@@ -501,8 +528,10 @@ class AccountsPanel(Static):
 class AccountCard(Static):
     """One account rendered full-size (used by the switch screen's list)."""
 
-    def __init__(self, acc: AccountSnapshot, *, threshold: float | None = None) -> None:
+    def __init__(self, acc: AccountSnapshot, *, threshold: float | None = None,
+                 codex: bool = False) -> None:
         super().__init__()
+        self._codex = codex
         self._acc = acc
         self._threshold = threshold
 
@@ -512,10 +541,20 @@ class AccountCard(Static):
 
     def render(self) -> Text:
         width = self.size.width or 80
+        acc = self._acc
+        if self._codex:
+            # A provider badge stays visible even when the section has scrolled offscreen.
+            from dataclasses import replace
+
+            tag = "Codex"
+            emails = [row["email"] for row in (self.app.codex_view or {}).get("accounts", [])]
+            if acc.org_name and org_tag_shown(self.app.org_tag, acc.email, emails):
+                tag += f" · {acc.org_name}"
+            acc = replace(acc, org_name=tag)
         return fitted_card_text(
-            self._acc, width, width, threshold=self._threshold,
+            acc, width, width, threshold=self._threshold,
             palette=Palette.from_theme(self.app.current_theme),
-            show_tag=self.app.tag_shown(self._acc),
+            show_tag=self._codex or self.app.tag_shown(acc),
         )
 
 
@@ -531,6 +570,20 @@ class AccountItem(ListItem):
         self.number = acc.number
         self.email = acc.email
         self.query_one(AccountCard).set_account(acc)
+
+
+class CodexItem(ListItem):
+    """A distinct item type keeps Codex slots out of Claude actions."""
+
+    def __init__(self, row: dict) -> None:
+        self.number = row["number"]
+        self.uid = row["uid"]
+        super().__init__(AccountCard(codex_views.card(row), codex=True))
+
+    def set_row(self, row: dict) -> None:
+        self.number = row["number"]
+        self.uid = row["uid"]
+        self.query_one(AccountCard).set_account(codex_views.card(row))
 
 
 class MenuItem(ListItem):

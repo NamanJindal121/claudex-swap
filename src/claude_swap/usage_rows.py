@@ -76,6 +76,15 @@ def _passed_row(label: str, window: dict) -> UsageRow:
     )
 
 
+def quota_windows(usage: dict):
+    """Standard windows in display order, then any other reported durations."""
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        if window := usage.get(key):
+            yield label, window
+    for window in usage.get("other_windows") or ():
+        yield window["name"], window
+
+
 def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[UsageRow]:
     """The rows of one measurement, in display order (module docstring)."""
     now = time.time()
@@ -92,9 +101,7 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
                 amounts=f"${spend['used']:,.2f} / ${spend['limit']:,.2f}",
             )
         )
-    for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
-        if not w:
-            continue
+    for label, w in quota_windows(usage):
         if oauth.window_reset_passed(w):
             rows.append(_passed_row(label, w))
             continue

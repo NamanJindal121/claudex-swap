@@ -542,6 +542,61 @@ def _bar_row_widths(
     return labels, tails
 
 
+def account_heading(
+    num: int | str, email: str, *, alias: str, active: bool, disabled: bool,
+    tag: str | None, plan: dict | None, now: float, layout: BarLayout | None,
+    usable_in: str | None = None,
+) -> str:
+    """One list header, in the same layout as the usage rows below it."""
+    if layout is not None:
+        from claude_swap import list_view
+
+        plan_age = None
+        if plan and now - plan["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
+            plan_age = format_age(int(plan["fetchedAt"] * 1000))
+        header = list_view.account_header(
+            layout.palette, num, email, alias=alias, tag=tag, active=active,
+            disabled=disabled, plan=plan["plan"] if plan else None,
+            plan_age=plan_age, usable_in=usable_in,
+        )
+        return list_view.to_ansi(header)
+    suffix = f" {muted(f'[{tag}]')}" if tag else ""
+    label = f"{accent(alias)} ({email})" if alias else email
+    markers = ""
+    if active:
+        markers += f" {bold_accent('(active)')}"
+    if disabled:
+        markers += f" {muted('(disabled)')}"
+    markers += _plan_marker(plan, now)
+    if usable_in is not None:
+        markers += f" {muted(f'· usable in {usable_in}')}"
+    return f"  {num}: {label}{suffix}{markers}"
+
+
+def status_heading(number: str, identity: str, total: int) -> str:
+    return (
+        f"{bolded('Status:')} {accent(f'Account-{number}')} ({identity})\n"
+        f"  {dimmed(f'Total managed accounts: {total}')}"
+    )
+
+
+def fit_usage_layout(
+    indent: int, blocks: list[tuple[UsageEntry, float | None]],
+    threshold: float | None = None, weekly_threshold: float | None = None,
+) -> BarLayout | None:
+    """Fit a single bar width across a provider's account rows."""
+    from claude_swap import list_view
+
+    labels: list[str] = []
+    tails: list[int] = []
+    for entry, login_expires_at in blocks:
+        block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
+        labels.extend(block_labels)
+        tails.extend(block_tails)
+    layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
+    return layout if layout.fits else None
+
+
 def _label_token_status(source: str, credentials: str) -> str | None:
     """Return ``oauth.build_token_status`` relabelled by credential source."""
     status = oauth.build_token_status(credentials)
@@ -7776,37 +7831,11 @@ class ClaudeAccountSwitcher:
             disabled = self._disabled_from_data(seq_data, str(num))
             plan = plans.get(str(num))
             usable_in = _usable_in(availability.get(str(num)), self._usage_store.clock())
-            if layout is not None:
-                from claude_swap import list_view
-
-                plan_age = None
-                if plan and self._usage_store.clock() - plan["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
-                    plan_age = format_age(int(plan["fetchedAt"] * 1000))
-                header = list_view.account_header(
-                    layout.palette,
-                    num,
-                    email,
-                    alias=alias,
-                    tag=self._tag_text(tag_mode, emails, email, org_name, org_uuid),
-                    active=is_active,
-                    disabled=disabled,
-                    plan=plan["plan"] if plan else None,
-                    plan_age=plan_age,
-                    usable_in=usable_in,
-                )
-                print(list_view.to_ansi(header))
-            else:
-                tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
-                label = f"{accent(alias)} ({email})" if alias else email
-                markers = ""
-                if is_active:
-                    markers += f" {bold_accent('(active)')}"
-                if disabled:
-                    markers += f" {muted('(disabled)')}"
-                markers += _plan_marker(plan, self._usage_store.clock())
-                if usable_in is not None:
-                    markers += f" {muted(f'· usable in {usable_in}')}"
-                print(f"  {num}: {label}{tag}{markers}")
+            print(account_heading(
+                num, email, alias=alias, active=is_active, disabled=disabled,
+                tag=self._tag_text(tag_mode, emails, email, org_name, org_uuid),
+                plan=plan, now=self._usage_store.clock(), layout=layout, usable_in=usable_in,
+            ))
             login_expires_at = oauth.login_expires_at_epoch(creds)
             for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
                 print(f"     {line}")
@@ -7884,21 +7913,12 @@ class ClaudeAccountSwitcher:
 
         if not printer.stdout_is_terminal():
             return None
-        from claude_swap import list_view
-
         try:
             threshold, weekly_threshold, _models = self._poll_policy_inputs()
         except Exception:
             self._logger.debug("Failed to read the switch lines", exc_info=True)
             threshold, weekly_threshold = None, None
-        labels: list[str] = []
-        tails: list[int] = []
-        for entry, login_expires_at in blocks:
-            block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
-            labels.extend(block_labels)
-            tails.extend(block_tails)
-        layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
-        return layout if layout.fits else None
+        return fit_usage_layout(indent, blocks, threshold, weekly_threshold)
 
     def _active_account_usage(
         self,
@@ -8020,11 +8040,7 @@ class ClaudeAccountSwitcher:
                 emails, email, org_name, org_uuid,
             )
             total = len(data.get("accounts", {}))
-            print(
-                f"{bolded('Status:')} {accent(f'Account-{account_num}')} "
-                f"({email}{tag})"
-            )
-            print(f"  {dimmed(f'Total managed accounts: {total}')}")
+            print(status_heading(account_num, email + tag, total))
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )
@@ -9979,6 +9995,11 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         legacy = get_legacy_backup_root()
         legacy_distinct = legacy != self.backup_dir
+        from claude_swap.codex import codex_home
+
+        home = codex_home().resolve()
+        if any(home.is_relative_to(root.resolve()) for root in (self.backup_dir, legacy)):
+            raise ClaudeSwitchError("Cannot purge: CODEX_HOME is inside a Claude backup directory.")
 
         # Refuse while any session-mode claude is running: purging would pull
         # its profile (and keychain entry) out from under a live process.

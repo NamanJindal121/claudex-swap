@@ -1,0 +1,614 @@
+"""Codex fixtures contain only synthetic credentials, never a real Codex home."""
+
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from claude_swap import cli
+from claude_swap.codex import CodexError, views
+from claude_swap.codex.auth import Login
+from claude_swap.codex.store import Store
+from claude_swap.exceptions import ClaudeSwitchError, LockError
+from claude_swap.locking import FileLock
+
+
+def jwt(**claims):
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"header.{body}.signature"
+
+
+def chat(workspace="work", user="user", refresh="secret-refresh", expires=None):
+    return json.dumps({
+        "auth_mode": "chatgpt", "OPENAI_API_KEY": None,
+        "tokens": {"id_token": jwt(sub=user, email="same@example.test"),
+                   "access_token": jwt(exp=expires if expires is not None else int(time.time()) + 900),
+                   "account_id": workspace, "refresh_token": refresh},
+        "last_refresh": "2026-11-05T00:00:00Z", "future_field": [1, 2],
+    }).encode()
+
+
+def api(key="test-only-key"):
+    return json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": key}).encode()
+
+
+@pytest.fixture
+def store(temp_home, monkeypatch):
+    monkeypatch.setattr("claude_swap.codex.daemon.running", lambda: False)
+    home = temp_home / "codex-home"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    return Store()
+
+
+def signin(monkeypatch, store, raw, alias="", target=None):
+    def fake_login(cmd, *, env, input, text, cwd):
+        assert cmd[:2] == ["codex", "login"]
+        assert Path(env["CODEX_HOME"]) == cwd != store.home
+        assert "OPENAI_API_KEY" not in env
+        (cwd / "auth.json").write_bytes(raw)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", fake_login)
+        return store.login(target, alias, None, None)
+
+
+@pytest.fixture
+def pair(store, monkeypatch):
+    (store.home / "auth.json").write_bytes(chat("one"))
+    one = store.add("personal")
+    two = signin(monkeypatch, store, chat("two"), "office")
+    return one, two
+
+
+def invoke(monkeypatch, *args):
+    monkeypatch.setattr(sys, "argv", ["cswap", *args])
+    cli.main()
+
+
+def test_workspace_identity_rotation_and_latest_credentials(store, pair):
+    first, second = pair
+    assert first.uid != second.uid
+    live = store.home / "auth.json"
+    assert Login.read(store.home).uid == first.uid
+    with pytest.raises(CodexError, match="Multiple"):
+        store.switch("same@example.test")
+    refreshed = chat("one", refresh="new-refresh")
+    live.write_bytes(refreshed)
+    target = store.profile(second.uid) / "auth.json"
+    incoming = target.read_bytes()
+    store.switch("office")
+    assert live.read_bytes() == incoming and not target.exists()
+    store.switch()
+    assert live.read_bytes() == refreshed
+    assert not (store.profile(first.uid) / "auth.json").exists()
+    assert "refresh" not in store.index.read_text()
+    if os.name != "nt":
+        for path in [live, target, store.index]:
+            assert path.stat().st_mode & 0o077 == 0
+
+
+def test_first_switch_from_empty_store_and_disabled_rotation(store, monkeypatch):
+    signin(monkeypatch, store, api(), "first")
+    signin(monkeypatch, store, api("two"), "second")
+    store.switch("1")
+    store.edit("second", "disable")
+    with pytest.raises(CodexError, match="enabled"):
+        store.switch()
+    store.switch("second")
+    store.edit("first", "alias", "home")
+    store.switch("home")
+    assert (store.home / "auth.json").read_bytes() == api()
+    with pytest.raises(CodexError, match="already taken"):
+        store.edit("home", "alias", "SECOND")
+    with pytest.raises(CodexError, match="live"):
+        store.edit("home", "remove")
+    store.edit("second", "remove")
+    assert len(store.accounts) == 1
+
+
+@pytest.mark.parametrize("bad", [b"{", b"{}", b'{"other_sessions":[{}]}', b'{"tokens":null}', b'{"tokens":{"access_token":"x","id_token":"x"}}'])
+def test_malformed_login_never_overwrites_a_slot(store, pair, bad):
+    live = store.home / "auth.json"
+    live.write_bytes(bad)
+    with pytest.raises(CodexError):
+        store.switch("2")
+    assert live.read_bytes() == bad
+    assert Login.read(store.profile(pair[1].uid)).uid == pair[1].uid
+
+
+def test_changed_login_never_overwrites_a_slot(store, pair):
+    live = store.home / "auth.json"
+    live.write_bytes(chat("one", user="another-user"))
+    with pytest.raises(CodexError, match="Unmanaged"):
+        store.switch("2")
+    assert not (store.profile(pair[0].uid) / "auth.json").exists()
+
+
+@pytest.mark.parametrize("setting", ["auto", "keyring", "ephemeral"])
+def test_non_file_store_is_not_changed(store, pair, setting):
+    config = store.home / "config.toml"
+    config.write_text(f'cli_auth_credentials_store = "{setting}"')
+    with pytest.raises(CodexError, match="file-backed"):
+        store.switch("2")
+    assert Login.read(store.home).uid == pair[0].uid
+    assert setting in config.read_text()
+
+
+def test_failed_switch_rolls_back_and_recovers_crash(store, pair, monkeypatch):
+    first, second = pair
+    replace = os.replace
+    live = store.home / "auth.json"
+    before = live.read_bytes()
+
+    def fail_publish(source, dest):
+        if dest == live:
+            raise PermissionError
+        return replace(source, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_publish)
+        with pytest.raises(PermissionError):
+            store.switch("2")
+    assert not store.journal.exists()
+    assert live.read_bytes() == before
+    staged = store.profile(first.uid) / "auth.json"
+    assert not staged.exists()
+    # Crash just before the commit rename, then just after it.
+    txn = json.dumps({"from": first.uid, "to": second.uid})
+    store.journal.write_text(txn)
+    staged.write_bytes(before)
+    with store.locked():
+        assert not staged.exists()
+    store.switch("2")
+    store.journal.write_text(txn)
+    with store.locked():
+        assert not store.journal.exists()
+        assert staged.read_bytes() == before
+
+
+def test_codex_writer_lock_blocks_switch(store, pair):
+    with FileLock(store.home / "auth.lock"):
+        with pytest.raises(LockError):
+            store.switch("2")
+    assert Login.read(store.home).uid == pair[0].uid
+
+
+def test_login_in_wrong_workspace_leaves_original_intact(store, pair, monkeypatch):
+    profile = store.profile(pair[1].uid)
+    original = Login.read(profile)
+    with pytest.raises(CodexError, match="matching"):
+        signin(monkeypatch, store, chat("other"), target="office")
+    assert Login.read(profile) == original
+    assert not list(store.root.glob("signin-*"))
+    signin(monkeypatch, store, chat("two", refresh="replaced"), target="office")
+    assert b"replaced" in Login.read(profile).raw
+
+
+def test_isolated_run_cannot_be_switched_or_removed(store, pair, monkeypatch):
+    profile = store.profile(pair[1].uid)
+    monkeypatch.setenv("OPENAI_API_KEY", "override")
+    before = Login.read(store.home)
+    refreshed = chat("two", refresh="new")
+
+    class Child:
+        pid = os.getpid()
+
+        def __init__(self, args, env):
+            assert args == ["codex", "--no-daemon", "exec", "--json"]
+            assert env["CODEX_HOME"] == str(profile)
+            assert "OPENAI_API_KEY" not in env
+
+        def wait(self):
+            for operation in [lambda: Store().switch("2"), lambda: Store().edit("2", "remove"),
+                              lambda: Store().run("2", [])]:
+                with pytest.raises(CodexError, match="running"):
+                    operation()
+            (profile / "auth.json").write_bytes(refreshed)
+            return 42
+
+        def poll(self):
+            return 42
+
+    monkeypatch.setattr(subprocess, "Popen", Child)
+    assert store.run("2", ["exec", "--json"]) == 42
+    assert Login.read(store.home) == before
+    assert not (profile / "run.pid").exists()
+    store.switch("2")
+    assert Login.read(store.home).raw == refreshed
+
+
+def test_usage_windows_cache_and_secret_redaction(store, pair, monkeypatch):
+    calls = []
+
+    def open_request(request, timeout):
+        calls.append(request)
+        assert not store.journal.exists()
+        with Store().locked():  # network never holds a storage lock
+            pass
+        assert request.full_url == "https://chatgpt.com/backend-api/wham/usage"
+        assert "secret-refresh" not in str(request.headers)
+        return io.BytesIO(json.dumps({"rate_limit": {
+            "primary_window": {"used_percent": 17, "limit_window_seconds": 18000, "reset_at": int(time.time()) + 3600},
+            "secondary_window": {"used_percent": 31, "limit_window_seconds": 604800},
+        }}).encode())
+
+    monkeypatch.setattr(views.urllib.request, "build_opener", lambda *_: Mock(open=open_request))
+    cache = {}
+    first = views.snapshot(cache=cache)
+    assert views.snapshot(cache=cache) == first
+    assert len(calls) == 2
+    assert {req.get_header("Chatgpt-account-id") for req in calls} == {"one", "two"}
+    rendered = views.text(first)
+    assert "├ 5h:" in rendered and "17%" in rendered
+    assert "└ 7d:" in rendered and "31%" in rendered
+    assert all(s not in json.dumps(first) + rendered for s in ("secret-refresh", "header.", pair[0].uid))
+    assert len(views.snapshot(status=True, cache=cache)["accounts"]) == 1
+
+
+@pytest.mark.parametrize("error", [OSError(), urllib.error.HTTPError("", 401, "", {}, None), ValueError()])
+def test_usage_error_retains_accounts(store, pair, monkeypatch, error):
+    monkeypatch.setattr(views.urllib.request, "build_opener", Mock(side_effect=error))
+    result = views.snapshot()
+    assert len(result["accounts"]) == 2
+    assert "usage unavailable" in views.text(result)
+
+
+def test_expired_and_api_credentials_are_not_sent(store, monkeypatch):
+    signin(monkeypatch, store, api(), "api")
+    signin(monkeypatch, store, chat(expires=0), "old")
+    monkeypatch.setattr(views.urllib.request, "build_opener", Mock(side_effect=AssertionError))
+    result = views.snapshot()
+    assert [r["usage"]["state"] for r in result["accounts"]] == ["API key", "login expired"]
+
+
+def test_cross_swap_does_not_offer_or_install_upstream_updates(monkeypatch, capsys):
+    from claude_swap import update_check
+
+    monkeypatch.setattr(update_check, "_detect_install_method", lambda: pytest.fail("upstream updater"))
+    assert update_check.check_for_update("0.1.0") is None
+    assert update_check.run_self_upgrade() == 0
+    assert "cross-swap" in capsys.readouterr().out
+
+
+def test_combined_views_and_targeted_actions(store, monkeypatch, capsys):
+    (store.home / "auth.json").write_bytes(api())
+    invoke(monkeypatch, "codex", "add", "--alias", "work")
+    signin(monkeypatch, store, api("test-only-2"), "home")
+    capsys.readouterr()
+    fake = Mock(sequence_file=store.index)
+    fake.list_accounts.return_value = {"accounts": [{"number": "1"}], "schemaVersion": 1}
+    fake.status.return_value = {"activeAccountNumber": "1"}
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", Mock(return_value=fake))
+    monkeypatch.setattr(cli, "load_update_settings", lambda _: Mock(check=False))
+    for cmd in ("list", "status"):
+        invoke(monkeypatch, cmd)
+        output = capsys.readouterr().out
+        assert output.index("Claude Code") < output.index("Codex") < output.index("work")
+        assert ("home" in output) == (cmd == "list")
+        assert "test-only" not in output
+        invoke(monkeypatch, cmd, "--json")
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["codex"]["activeAccountNumber"] == "1"
+        assert "test-only" not in str(payload)
+        invoke(monkeypatch, cmd, "--provider", "claude", "--json")
+        claude = json.loads(capsys.readouterr().out)
+        assert "codex" not in claude
+        invoke(monkeypatch, "claude", cmd, "--json")
+        assert json.loads(capsys.readouterr().out) == claude
+        invoke(monkeypatch, "codex", cmd, "--json")
+        assert json.loads(capsys.readouterr().out) == payload["codex"]
+    invoke(monkeypatch, "switch", "--provider", "codex", "home")
+    assert Login.read(store.home).raw == api("test-only-2")
+    fake.switch_to.assert_not_called()
+    invoke(monkeypatch, "switch", "home")
+    fake.switch_to.assert_called_once()
+    original = fake.switch_to.call_args
+    fake.switch_to.reset_mock()
+    invoke(monkeypatch, "claude", "switch", "home")
+    assert fake.switch_to.call_args_list == [original]
+    assert Login.read(store.home).raw == api("test-only-2")
+
+
+@pytest.mark.parametrize("verb", ["config", "auto", "alias", "run", "rc"])
+def test_claude_namespace_dispatch(monkeypatch, verb):
+    handler = Mock()
+    monkeypatch.setattr(cli, f"_{verb}_command", handler)
+    args = ["work", "--", "--provider", "codex"] if verb in ("run", "rc") else []
+    monkeypatch.setattr(cli.codex, "configured", lambda: pytest.fail("unexpected Codex lookup"))
+    invoke(monkeypatch, "claude", verb, *args)
+    if verb == "rc":
+        handler.assert_called_once_with(verb, args)
+    else:
+        handler.assert_called_once_with(args)
+
+
+@pytest.mark.parametrize("verb", ["tui", "watch"])
+def test_claude_namespace_interactive_views(monkeypatch, verb):
+    run = Mock(return_value=0)
+    monkeypatch.setattr("claude_swap.tui.run", run)
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", Mock())
+    monkeypatch.setattr(cli, "load_update_settings", lambda _: Mock(check=False))
+    with pytest.raises(SystemExit) as exit_info:
+        invoke(monkeypatch, "claude", verb)
+    assert exit_info.value.code == 0
+    assert run.call_args.kwargs["include_codex"] is False
+    assert run.call_args.kwargs.get("start", "dashboard") == ("watch" if verb == "watch" else "dashboard")
+
+
+def test_either_provider_can_fail(store, monkeypatch, capsys):
+    (store.home / "auth.json").write_bytes(api())
+    store.add("office")
+    fake = Mock(sequence_file=store.index)
+    fake.list_accounts.side_effect = ClaudeSwitchError("Claude unavailable")
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", Mock(return_value=fake))
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, "list", "--json")
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["codex"]["accounts"][0]["alias"] == "office"
+    fake.list_accounts.side_effect = None
+    fake.list_accounts.return_value = {"accounts": ["claude"]}
+    store.index.write_text("not json")
+    invoke(monkeypatch, "list", "--json")
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["accounts"] == ["claude"] and payload["codex"]["error"]
+
+
+def test_api_key_login_uses_stdin_not_command_line(store, monkeypatch, capsys):
+    key = "private-test-input"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(key + "\n"))
+    monkeypatch.setenv("OPENAI_API_KEY", "ignored")
+
+    def fake(cmd, *, input, env, cwd, text):
+        assert "--with-api-key" in cmd and key not in str(cmd)
+        assert input == key and "OPENAI_API_KEY" not in env
+        (cwd / "auth.json").write_bytes(api(key))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    invoke(monkeypatch, "codex", "login", "--with-api-key", "--alias", "api")
+    assert not (store.home / "auth.json").exists()
+    invoke(monkeypatch, "codex", "switch", "api", "--json")
+    output = capsys.readouterr()
+    assert key not in output.out + output.err + store.index.read_text()
+    assert (store.home / "auth.json").read_bytes() == api(key)
+
+
+def test_failed_login_index_update_preserves_old_credentials(store, pair, monkeypatch):
+    profile = store.profile(pair[1].uid)
+    original = Login.read(profile)
+    monkeypatch.setattr(store, "_save", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(OSError):
+        signin(monkeypatch, store, chat("two", refresh="replacement"), target="2")
+    assert Login.read(profile) == original
+
+
+def test_run_releases_stale_pid_and_copies_only_safe_settings(store, pair, monkeypatch):
+    profile = store.profile(pair[1].uid)
+    (profile / "run.pid").write_text("12345")
+    monkeypatch.setattr("claude_swap.codex.store.is_pid_alive", lambda pid: False)
+    (store.home / "config.toml").write_text('model = "custom"\n[mcp_servers.private]\nsecret = "hidden"\n')
+    child = Mock(pid=12346)
+    child.wait.return_value = child.poll.return_value = 0
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    assert store.run("office", []) == 0
+    profile_config = (profile / "config.toml").read_text()
+    assert "custom" in profile_config and "hidden" not in profile_config
+    assert not (profile / "run.pid").exists()
+
+
+def test_failed_codex_login_never_activates_or_leaves_scratch_files(store, pair, monkeypatch):
+    before = Login.read(store.home)
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=Mock(returncode=1)))
+    with pytest.raises(CodexError, match="cancelled"):
+        store.login(None, "", "--device-auth", None)
+    assert Login.read(store.home) == before
+    assert not list(store.root.glob("signin-*"))
+
+
+@pytest.mark.parametrize("status", [False, True])
+@pytest.mark.parametrize("tty,width,bars", [(True, 120, True), (True, 35, False), (False, 120, False)])
+def test_codex_usage_uses_claude_layout(store, pair, monkeypatch, status, tty, width, bars):
+    from claude_swap import printer
+    from claude_swap.usage_bars import BAR_FILLED
+
+    monkeypatch.setattr(printer, "stdout_is_terminal", lambda: tty)
+    monkeypatch.setattr(printer, "colors_enabled", lambda: False)
+    monkeypatch.setenv("COLUMNS", str(width))
+    reset = int(time.time()) + 3600
+    reading = {"state": "ok", "plan": "Plus", "windows": [
+        {"seconds": 604800, "usedPercent": 74, "resetAt": reset + 3 * 86400},
+        {"seconds": 18000, "usedPercent": 39, "resetAt": reset},
+    ]}
+    monkeypatch.setattr(views, "fetch_usage", lambda _: reading)
+    view = views.snapshot(status=status, internal=True)
+    rendered = views.text(view, status=status)
+    assert rendered.index("├ 5h:") < rendered.index("└ 7d:")
+    assert (BAR_FILLED in rendered) == bars
+    assert "39%" in rendered and "74%" in rendered and "resets" in rendered
+    if status:
+        assert "Status: Account-1" in rendered and "Total managed accounts: 2" in rendered
+        assert "office" not in rendered
+    else:
+        assert "Accounts:" in rendered and "· Plus" in rendered
+        assert ("[ACTIVE]" if bars else "(active)") in rendered
+    public = views.snapshot(status=status)
+    assert "uid" not in public["accounts"][0]
+    assert set(public["accounts"][0]["usage"]) == {"state", "windows"}
+
+
+def test_custom_duration_and_passed_reset_in_all_views(store, pair, monkeypatch):
+    from claude_swap.tui.widgets import account_card_text, mini_account_text
+
+    reading = {"state": "ok", "windows": [
+        {"seconds": 86400, "usedPercent": 57, "resetAt": None},
+        {"seconds": 18000, "usedPercent": 98, "resetAt": int(time.time()) - 60},
+    ]}
+    monkeypatch.setattr(views, "fetch_usage", lambda _: reading)
+    view = views.snapshot()
+    acc = views.card(view["accounts"][0])
+    for rendered in (views.text(view), account_card_text(acc, 110).plain,
+                     mini_account_text(acc, time.time()).plain):
+        assert "1d" in rendered and "57%" in rendered
+        assert "5h" in rendered and "98%" not in rendered and "7d" not in rendered
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_daemon_switch_json_requires_explicit_restart(store, pair, monkeypatch, capsys, restart):
+    from claude_swap.codex import daemon
+
+    monkeypatch.setattr(daemon, "running", lambda: True)
+    fake = Mock()
+    monkeypatch.setattr(daemon, "restart", fake)
+    args = ["--restart-daemon"] if restart else []
+    invoke(monkeypatch, "codex", "switch", "office", "--json", *args)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["daemonRestarted"] is restart
+    if restart:
+        fake.assert_called_once_with(pair[1].uid)
+    else:
+        fake.assert_not_called()
+        assert "--no-daemon" in payload["warning"]
+
+
+def test_daemon_restart_rechecks_selection(store, pair, monkeypatch):
+    from claude_swap.codex import daemon
+
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(CodexError, match="changed"):
+        daemon.restart(pair[1].uid)
+    run.assert_not_called()
+    daemon.restart(pair[0].uid)
+    assert run.call_args.args[0] == ["codex", "app-server", "daemon", "restart"]
+
+
+def test_daemon_warning_preserves_disk_identity(store, pair, monkeypatch):
+    monkeypatch.setattr("claude_swap.codex.daemon.may_be_stale", lambda: True)
+    monkeypatch.setattr(views, "fetch_usage", lambda _: {"state": "unavailable"})
+    view = views.snapshot(status=True)
+    assert view["activeAccountNumber"] == "1"
+    assert "--no-daemon" in views.text(view, status=True)
+
+
+@pytest.mark.parametrize("answer, expected", [("y", True), ("n", False), ("", False)])
+def test_interactive_restart_is_opt_in(store, pair, monkeypatch, capsys, answer, expected):
+    from claude_swap.codex import daemon, views
+
+    monkeypatch.setattr(daemon, "running", lambda: True)
+    restart = Mock()
+    monkeypatch.setattr(daemon, "restart", restart)
+    monkeypatch.setattr(views, "fetch_usage", lambda _: {"state": "unavailable"})
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    prompts = []
+
+    def reply(message):
+        prompts.append(message)
+        assert Login.read(store.home).uid == pair[1].uid
+        restart.assert_not_called()
+        return answer
+
+    monkeypatch.setattr("builtins.input", reply)
+    invoke(monkeypatch, "codex", "switch", "office")
+    assert prompts == [f"{daemon.PROMPT} [y/N] "]
+    assert Login.read(store.home).uid == pair[1].uid
+    if expected:
+        restart.assert_called_once_with(pair[1].uid)
+    else:
+        restart.assert_not_called()
+        assert "--no-daemon" in capsys.readouterr().out
+
+
+def test_unrecognized_switch_option_never_rotates_credentials(store, pair, monkeypatch):
+    with pytest.raises(SystemExit) as exc:
+        invoke(monkeypatch, "codex", "switch", "office", "--hot-reload")
+    assert exc.value.code == 2
+    assert Login.read(store.home).uid == pair[0].uid
+    assert Login.read(store.profile(pair[1].uid)).uid == pair[1].uid
+
+
+@pytest.mark.parametrize("args", [["logout"], ["login"], ["app-server"], ["--daemon"],
+                                  ["exec", "-c", "x=y"], ["exec", "--remote=example"]])
+def test_run_rejects_non_session_commands(store, pair, monkeypatch, args):
+    child = Mock()
+    monkeypatch.setattr(subprocess, "Popen", child)
+    with pytest.raises(CodexError, match="exec"):
+        store.run("2", args)
+    child.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["switch", "remove", "recover"])
+def test_saved_writer_lock_preserves_login(store, pair, action):
+    one, two = pair
+    if action == "recover":
+        store.journal.write_text(json.dumps({"from": one.uid, "to": two.uid}))
+    profile = store.profile(two.uid if action == "remove" else one.uid)
+    with FileLock(profile / "auth.lock"), pytest.raises(LockError):
+        if action == "remove":
+            store.edit("2", "remove")
+        else:
+            store.switch("2")
+    assert Login.read(store.home).uid == one.uid
+    assert Login.read(store.profile(two.uid)).uid == two.uid
+
+
+@pytest.mark.parametrize("action", ["register", "remove"])
+def test_recover_interrupted_index_write(store, pair, monkeypatch, action):
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_save", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            if action == "register":
+                signin(patch, store, chat("extra"))
+            else:
+                store.edit("2", "remove")
+    assert store.journal.exists()
+    with store.locked():
+        assert not store.journal.exists()
+        assert len(store.accounts) == (3 if action == "register" else 1)
+        for account in store.accounts[1:]:
+            assert Login.read(store.profile(account.uid)).uid == account.uid
+
+
+@pytest.mark.parametrize("field", ["id_token", "access_token"])
+def test_reject_conflicting_workspaces(store, field):
+    doc = json.loads(chat())
+    doc["tokens"][field] = jwt(sub="user", **{"https://api.openai.com/auth": {
+        "chatgpt_account_id": "another"}})
+    (store.home / "auth.json").write_text(json.dumps(doc))
+    with pytest.raises(CodexError, match="Conflicting"):
+        store.add()
+    assert not store.index.exists()
+
+
+def test_purge_refuses_nested_codex_home(store):
+    switcher = Mock(backup_dir=store.home.parent)
+    with pytest.raises(ClaudeSwitchError, match="CODEX_HOME"):
+        cli.ClaudeAccountSwitcher.purge(switcher)
+
+
+def test_failed_usage_does_not_echo_provider_body(store, pair, monkeypatch, capsys, caplog):
+    def unavailable(*args, **kwargs):
+        raise urllib.error.HTTPError(args[0].full_url, 403, "private-marker", {},
+                                     io.BytesIO(b"private-marker"))
+
+    opener = Mock()
+    opener.open.side_effect = unavailable
+    monkeypatch.setattr(views.urllib.request, "build_opener", lambda _: opener)
+    for flags in ([], ["--json"]):
+        invoke(monkeypatch, "codex", "list", *flags)
+        out = capsys.readouterr()
+        rendered = out.out + out.err + caplog.text
+        assert "private-marker" not in rendered
+        assert "secret-refresh" not in rendered
+        assert Login.read(store.home).access not in rendered
+    assert opener.open.call_count >= 2

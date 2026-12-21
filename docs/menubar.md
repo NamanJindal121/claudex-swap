@@ -29,7 +29,7 @@ The plist lives at `~/Library/LaunchAgents/com.cswap.menubar.plist` while Start 
 
 ## Upgrades
 
-`cswap upgrade` restarts a running menu bar when the build changed; after an upgrade made some other way, the next `cswap menubar` notices the old build and restarts it.
+After installing an update, run `cswap menubar` to restart a running service on the new build.
 
 ## Environment
 

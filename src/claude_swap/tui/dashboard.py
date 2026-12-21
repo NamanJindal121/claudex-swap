@@ -17,6 +17,7 @@ No global command palette: actions live where their context is.
 
 from __future__ import annotations
 
+import asyncio
 from functools import partial
 from typing import TYPE_CHECKING, Callable
 
@@ -26,7 +27,7 @@ from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
 from claude_swap.models import AccountsSnapshot
-from claude_swap.tui.widgets import AccountItem, AccountsPanel, MenuItem
+from claude_swap.tui.widgets import AccountItem, AccountsPanel, CodexItem, MenuItem
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
@@ -225,27 +226,46 @@ class AccountListScreen(Screen):
 
     def __init__(self) -> None:
         super().__init__()
+        self._render_lock = asyncio.Lock()
         self._numbers: list[str] = []
         self._stamps: dict[str, float | None] = {}
 
     def compose(self) -> ComposeResult:
         yield Static("", id="list-title")
         yield ListView(id="accounts")
+        note = Static(id="codex-note", markup=False)
+        note.display = False
+        yield note
         yield Footer()
 
     def on_mount(self) -> None:
         self.watch(self.app, "snapshot", self._on_snapshot)
+        self.watch(self.app, "codex_view", self._on_snapshot)
 
-    async def _on_snapshot(self, snap: AccountsSnapshot | None) -> None:
-        if snap is None:
-            return
+    async def _on_snapshot(self, _value) -> None:
+        async with self._render_lock:
+            await self._render_accounts()
+
+    async def _render_accounts(self) -> None:
+        snap = self.app.snapshot or AccountsSnapshot(None, (), 0)
+        view = self.app.codex_view or {}
+        rows = view.get("accounts", [])
+        note = self.query_one("#codex-note", Static)
+        message = view.get("error") or view.get("warning")
+        note.display = bool(message)
+        if message:
+            note.update(f"Codex: {message}")
         listview = self.query_one("#accounts", ListView)
-        numbers = [acc.number for acc in snap.accounts]
+        numbers = [acc.number for acc in snap.accounts] + ["codex:" + row["uid"] for row in rows]
         if numbers != self._numbers:
             first_build = not self._numbers
             previous = listview.index
+            if previous is not None and previous < len(self._numbers):
+                key = self._numbers[previous]
+                previous = numbers.index(key) if key in numbers else None
             await listview.clear()
-            await listview.extend(AccountItem(acc) for acc in snap.accounts)
+            items = [AccountItem(acc) for acc in snap.accounts]
+            await listview.extend([*items, *(CodexItem(row) for row in rows)])
             self._numbers = numbers
             listview.index = (
                 self._index_after_build(snap, first_build, previous)
@@ -255,6 +275,8 @@ class AccountListScreen(Screen):
         else:
             for item, acc in zip(listview.query(AccountItem), snap.accounts):
                 item.set_account(acc)
+            for item, row in zip(listview.query(CodexItem), rows):
+                item.set_row(row)
         self._flash_updated(snap, listview)
 
     def _index_after_build(
@@ -263,7 +285,7 @@ class AccountListScreen(Screen):
         """Where the cursor lands after the list is (re)built."""
         if first_build:
             return self._active_index(snap)
-        return min(previous or 0, len(snap.accounts) - 1)
+        return min(previous or 0, len(self._numbers) - 1)
 
     def _active_index(self, snap: AccountsSnapshot) -> int:
         return next(
@@ -278,14 +300,17 @@ class AccountListScreen(Screen):
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
         new_stamps = {acc.number: acc.usage.fetched_at for acc in snap.accounts}
+        for row in (self.app.codex_view or {}).get("accounts", []):
+            if row["usage"]["state"] == "ok":
+                new_stamps["codex:" + row["uid"]] = row.get("fetchedAt")
         if self._stamps:
             changed = {
                 num
                 for num, ts in new_stamps.items()
                 if ts is not None and ts != self._stamps.get(num)
             }
-            for item in listview.query(AccountItem):
-                if item.number in changed and not item.has_class("flash"):
+            for item, key in zip(listview.children, self._numbers):
+                if key in changed and not item.has_class("flash"):
                     item.add_class("flash")
                     self.set_timer(FLASH_S, partial(item.remove_class, "flash"))
         self._stamps = new_stamps
@@ -318,9 +343,13 @@ class SwitchScreen(AccountListScreen):
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
-        if isinstance(item, AccountItem):
+        if isinstance(item, CodexItem):
+            self.app.do_switch_codex(item.number, item.uid)
+        elif isinstance(item, AccountItem):
             self.app.do_switch(item.number)
-            self.app.pop_screen()
+        else:
+            return
+        self.app.pop_screen()
 
     def action_select_highlighted(self) -> None:
         listview = self.query_one("#accounts", ListView)
@@ -388,8 +417,8 @@ class WatchScreen(AccountListScreen):
         title = self.query_one("#list-title", Static)
         if on:
             snap = self.app.snapshot
-            if snap is not None and snap.accounts:
-                listview.index = self._active_index(snap)
+            if self._numbers:
+                listview.index = self._active_index(snap) if snap else 0
             listview.focus()
             title.update(self._SELECT_TITLE)
         else:
@@ -405,9 +434,13 @@ class WatchScreen(AccountListScreen):
         if not self._selecting:
             return  # e.g. a stray click while just watching
         item = event.item
-        if isinstance(item, AccountItem):
+        if isinstance(item, CodexItem):
+            self.app.do_switch_codex(item.number, item.uid)
+        elif isinstance(item, AccountItem):
             self.app.do_switch(item.number)
-            self._set_selecting(False)  # stay here, keep watching
+        else:
+            return
+        self._set_selecting(False)  # stay here, keep watching
 
     def action_select_highlighted(self) -> None:
         if self._selecting:

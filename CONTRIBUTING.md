@@ -1,12 +1,12 @@
-# Contributing to claude-swap
+# Contributing to cross-swap
 
-Thanks for wanting to help. I maintain claude-swap in my spare time, and a lot of what is good in it came from other people. Bug reports, ideas, documentation fixes and code are all welcome, whether this is your first contribution anywhere or your hundredth.
+Bug reports, ideas, documentation fixes and code are welcome.
 
 ## Ways to help
 
-- **Report a bug.** Use the [bug report form](https://github.com/realiti4/claude-swap/issues/new/choose). It asks for the few things needed to reproduce the problem and tells you what to redact.
+- **Report a bug.** Use the bug report form in this repository. It asks for the few things needed to reproduce the problem and tells you what to redact.
 - **Report a security problem.** Do it privately; [SECURITY.md](SECURITY.md) says how.
-- **Suggest something.** Use the feature request form for a concrete proposal, or [Discussions](https://github.com/realiti4/claude-swap/discussions) for a question or a half-formed idea.
+- **Suggest something.** Use the feature request form in this repository.
 - **Improve the documentation.** Typos, unclear sentences and missing examples are all worth a pull request.
 - **Send code.** The rest of this page is about that.
 
@@ -21,8 +21,7 @@ For a new feature, a new flag or a change to how something is meant to behave, p
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/). It installs the right Python for you.
 
 ```bash
-git clone https://github.com/realiti4/claude-swap.git
-cd claude-swap
+# From the root of your cross-swap checkout:
 uv sync
 uv run cswap help
 ```

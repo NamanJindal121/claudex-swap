@@ -1,10 +1,14 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -41,6 +45,12 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --locked
+
+      - name: Verify installed entry points
+        run: |
+          uv run --locked cswap --version
+          uv run --locked cross-swap --version
+          uv run --locked cswap codex switch --help
 
       - name: Run tests
         # The whole suite on every entry, never a selection per system: a test

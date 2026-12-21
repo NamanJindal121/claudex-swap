@@ -1,12 +1,7 @@
-name: Publish to PyPI
+name: Build GitHub release files
 
-on:
-  release:
-    types: [published]
+on: workflow_dispatch
 
-# The build job cannot upload to PyPI. Only the publish job may request the
-# upload token, and it runs nothing but the download and the upload.
-#
 # Each action is pinned to a commit, because a tag or a branch can be moved to
 # other code. The comment beside a pin names the release it is.
 
@@ -30,25 +25,9 @@ jobs:
       - name: Build package
         run: python -m build
 
-      - name: Hand the built files to the publish job
+      - name: Save wheel and source archive for review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
-
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-
-    steps:
-      - name: Fetch the built files
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist
-          path: dist/
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

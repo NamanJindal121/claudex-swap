@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from claude_swap import DISTRIBUTION
 from claude_swap.cache import CACHE_DIR, MISSING, read_cache, write_cache
 
 CACHE_PATH = CACHE_DIR / "update_check.json"
@@ -268,6 +269,9 @@ def held_back_release_notice(current_version: str) -> str | None:
 
 def check_for_update(current_version: str) -> str | None:
     """Return a notification string if a newer version exists, else None."""
+    # GitHub builds must not use the upstream PyPI feed or its shared cache.
+    if DISTRIBUTION != "claude-swap":
+        return None
     try:
         method = _detect_install_method()
         cached_data = read_cache(CACHE_PATH, CACHE_TTL)
@@ -351,7 +355,7 @@ def install_identity() -> dict:
 
     source = None
     try:
-        raw = metadata.distribution("claude-swap").read_text("direct_url.json")
+        raw = metadata.distribution(DISTRIBUTION).read_text("direct_url.json")
         if raw:
             source = (json.loads(raw).get("vcs_info") or {}).get("commit_id") or None
     except (OSError, ImportError, ValueError, AttributeError, TypeError):
@@ -434,6 +438,12 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     the cooldown hides, since uv itself only reports "Nothing to upgrade".
     """
     from claude_swap.printer import accent, error, warning
+
+    if DISTRIBUTION != "claude-swap":
+        print("cross-swap is distributed on GitHub, not PyPI. No changes made.\n"
+              "Install the latest release wheel with: uv tool install --reinstall <wheel-path>\n"
+              "For a source checkout, update the checkout and run: uv sync --locked")
+        return 0
 
     if current_version is None:
         from claude_swap import __version__

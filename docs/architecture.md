@@ -10,6 +10,10 @@ claude-swap keeps a backup of each Claude Code login in a numbered slot: the cre
 
 It works on the same files and Keychain items Claude Code uses, and takes Claude Code's own locks while it does.
 
+## Codex CLI
+
+`codex/store.py` manages Codex slots under `CODEX_HOME/.cswap` independently of the Claude switcher. `codex/auth.py` reads identity and storage settings; `codex/views.py` reads usage outside the account lock. The CLI and Textual app compose separate Claude and Codex views in that order. A Codex selection carries the provider and slot identity, never just a shared slot number. See [Codex accounts](codex.md).
+
 ## Modules
 
 **Surfaces.** They parse input and render output, and hold no account logic.

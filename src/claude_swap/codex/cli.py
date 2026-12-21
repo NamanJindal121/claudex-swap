@@ -1,0 +1,177 @@
+"""Provider-specific CLI. Never reinterpret arguments passed through to a child."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import sys
+
+from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.printer import accent, bolded, dimmed, muted
+
+from . import CodexError, daemon
+from .store import Store
+from .views import account_info, snapshot, text
+
+
+def select_provider(argv: list[str]) -> tuple[str | None, list[str]]:
+    if not argv:
+        return None, argv
+    if argv[0] in {"claude", "codex"}:
+        return argv[0], argv[1:]
+    if argv[0] not in {"list", "ls", "status", "switch", "remove", "rm", "alias", "enable", "disable"}:
+        return None, argv
+    for i, arg in enumerate(argv[1:], 1):
+        if arg == "--":
+            break
+        if arg == "--provider" or arg.startswith("--provider="):
+            end = i + (2 if arg == "--provider" else 1)
+            if "=" in arg:
+                provider = arg.partition("=")[2]
+            else:
+                provider = argv[i + 1] if end <= len(argv) else ""
+            if provider not in {"claude", "codex"}:
+                raise SystemExit("--provider must be claude or codex")
+            return provider, argv[:i] + argv[end:]
+    return None, argv
+
+
+def list_aliases() -> None:
+    print(bolded("Codex aliases:"))
+    store = Store()
+    try:
+        with store.locked():
+            rows = [(a.number, a.alias, a.email or ("ChatGPT" if a.workspace else "API key"))
+                    for a in store.accounts if a.alias]
+        if not rows:
+            print(dimmed("No aliases set"))
+        for number, alias, email in rows:
+            print(f"  {number}: {alias} {muted(f'({email})')}")
+    except (ClaudeSwitchError, OSError):
+        print("Cannot read Codex aliases.", file=sys.stderr)
+
+
+def _parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=f"{prog} codex", description="Manage Codex CLI accounts")
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add", help="save the current Codex login")
+    add.add_argument("--alias", default="")
+    login = commands.add_parser("login", help="sign in separately, or replace an inactive login")
+    login.add_argument("account", nargs="?")
+    login.add_argument("--alias", default="")
+    methods = login.add_mutually_exclusive_group()
+    methods.add_argument("--device-auth", action="store_const", const="--device-auth", dest="method")
+    methods.add_argument("--with-api-key", action="store_const", const="--with-api-key", dest="method",
+                         help="read the API key from stdin or a hidden prompt")
+    for name, help_text in (("list", "show accounts and usage"), ("status", "show the active login"),
+                            ("switch", "switch by slot, email or alias; omit to rotate")):
+        command = commands.add_parser(name, help=help_text, aliases=["ls"] if name == "list" else [])
+        if name == "switch":
+            command.add_argument("account", nargs="?")
+            command.add_argument(
+                "--restart-daemon", action="store_true",
+                help="restart a running Codex server (may interrupt active sessions)",
+            )
+        command.add_argument("--json", action="store_true")
+    alias = commands.add_parser("alias", aliases=["rename"], help="set or clear a short name")
+    alias.add_argument("account", nargs="?")
+    alias.add_argument("name", nargs="?")
+    alias.add_argument("--unset", action="store_true")
+    remove = commands.add_parser("remove", aliases=["rm"], help="forget an inactive login")
+    remove.add_argument("account")
+    remove.add_argument("-y", "--yes", action="store_true")
+    for name, help_text in (("disable", "skip in rotation"), ("enable", "include in rotation")):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("account")
+    run = commands.add_parser("run", help="run an inactive login in an isolated Codex home")
+    run.add_argument("account")
+    run.add_argument("args", nargs=argparse.REMAINDER)
+    return parser
+
+
+def main(argv: list[str], prog: str) -> None:
+    parser = _parser(prog)
+    args = parser.parse_args(argv)
+    verb = args.command
+    as_json = getattr(args, "json", False)
+    store = Store()
+    try:
+        if verb in ("list", "ls", "status"):
+            view = snapshot(status=verb == "status", internal=not as_json)
+            print(json.dumps(view, indent=2) if as_json else text(view, status=verb == "status"))
+            if view.get("error"):
+                sys.exit(1)
+            return
+        if getattr(args, "account", None) == "":
+            parser.error("account must not be empty")
+        if verb == "run":
+            sys.exit(store.run(args.account, args.args))
+        if verb == "add":
+            account = store.add(args.alias)
+        elif verb == "login":
+            key = None
+            if args.method == "--with-api-key":
+                key = getpass.getpass("API key: ") if sys.stdin.isatty() else sys.stdin.read().strip()
+                if not key:
+                    raise CodexError("Missing API key.")
+            account = store.login(args.account, args.alias, args.method, key)
+        elif verb == "switch":
+            account = store.switch(args.account)
+            running = daemon.running()
+            restart = running and args.restart_daemon
+            if running and not restart and not as_json and sys.stdin.isatty() and sys.stdout.isatty():
+                print(f"Selected Codex login on disk: {account.label}")
+                try:
+                    restart = input(f"{daemon.PROMPT} [y/N] ").strip().lower() in ("y", "yes")
+                except EOFError:
+                    restart = False
+            if restart:
+                daemon.restart(account.uid)
+            if as_json:
+                result = {"schemaVersion": 1, "provider": "codex", "to": account_info(account)}
+                if running:
+                    result["daemonRestarted"] = restart
+                    if not restart:
+                        result["warning"] = daemon.NOTE
+                print(json.dumps(result, indent=2))
+                return
+            label = "Selected on disk:" if running and not restart else "Switched to"
+            print(f"{accent(label)} Codex Account-{account.number} ({account.label})")
+            try:
+                print(text(snapshot(internal=True)))
+            except Exception:
+                # The switch has committed. Never report a failed repaint as a failed switch.
+                print(dimmed("  (usage display unavailable — run `cswap codex list` to retry)"))
+            if running and not restart:
+                print("\nUse `codex --no-daemon` or, after saving work, `codex app-server daemon restart`.")
+            else:
+                print(dimmed("\nStart a new Codex session and check /status."))
+            return
+        elif verb in ("alias", "rename"):
+            if not args.account and not args.unset:
+                list_aliases()
+                return
+            if not args.account or bool(args.name) == args.unset:
+                parser.error("specify a name or --unset")
+            account = store.edit(args.account, "alias", args.name or "")
+        elif verb in ("remove", "rm"):
+            with store.locked():
+                selected = store.resolve(args.account)
+            if not args.yes and input(f"Remove Codex login {selected.label}? [y/N] ").lower() not in ("y", "yes"):
+                return
+            account = store.edit(args.account, "remove", expected=selected.uid)
+            print(f"{accent('Removed')} Codex Account-{account.number} ({account.label}). Profile history was not deleted.")
+            return
+        else:
+            account = store.edit(args.account, verb)
+        print(f"{accent('Saved')} Codex Account-{account.number} ({account.label})")
+    except (ClaudeSwitchError, OSError, EOFError, subprocess.SubprocessError) as exc:
+        message = str(exc) if isinstance(exc, ClaudeSwitchError) else "Check the Codex installation, input and file permissions."
+        if as_json:
+            print(json.dumps({"schemaVersion": 1, "error": message}))
+        else:
+            print(f"Codex: {message}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

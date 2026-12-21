@@ -20,6 +20,12 @@ from claude_swap.update_check import (
 )
 
 
+@pytest.fixture(autouse=True)
+def upstream_distribution(monkeypatch):
+    # Exercise the PyPI updater only in its original distribution context.
+    monkeypatch.setattr("claude_swap.update_check.DISTRIBUTION", "claude-swap")
+
+
 def _make_pypi_response(version: str) -> MagicMock:
     data = json.dumps({"info": {"version": version}}).encode()
     mock_resp = MagicMock()

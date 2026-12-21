@@ -1,8 +1,9 @@
-"""Multi-account switcher for Claude Code."""
+"""Multi-account switcher for Claude Code and Codex."""
 
 from importlib.metadata import version
 
-__version__ = version("claude-swap")
+DISTRIBUTION = "cross-swap"
+__version__ = version(DISTRIBUTION)
 
 from claude_swap.switcher import ClaudeAccountSwitcher
 

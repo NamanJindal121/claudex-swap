@@ -1,0 +1,423 @@
+"""Codex slots live in CODEX_HOME/.cswap, outside Claude's purge boundary.
+
+There is no cached active pointer. Read the live identity every time. Under
+cswap's index lock and Codex's write locks, stage the outgoing login, then
+rename the target auth.json directly over the live one. That rename commits
+both ownership changes. The journal contains only IDs, not another token.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, is_link
+from claude_swap.locking import FileLock
+from claude_swap.process_detection import is_pid_alive
+
+from . import CodexError, codex_home
+from .auth import Login, check_storage, read_config
+
+
+@dataclass
+class Account:
+    number: int
+    uid: str
+    email: str
+    workspace: str
+    alias: str = ""
+    disabled: bool = False
+
+    @property
+    def label(self) -> str:
+        return self.alias or self.email or ("ChatGPT" if self.workspace else "API key")
+
+
+def _private_dir(path: Path) -> None:
+    if is_link(path):
+        raise CodexError("Refusing a linked Codex profile directory.")
+    path.mkdir(mode=0o700, exist_ok=True)
+    if os.name != "nt" and path.stat().st_mode & 0o077:
+        raise CodexError("Codex profile directory must be private (mode 0700).")
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        raise CodexError("Cannot read Codex account metadata.") from None
+
+
+def _lock(path: Path) -> FileLock:
+    if is_link(path):
+        raise CodexError("Refusing a linked Codex lock file.")
+    return FileLock(path, timeout=1)
+
+
+@contextmanager
+def _auth_locks(home: Path):
+    # Codex 0.177 creates both files. Don't wait on a network refresh.
+    with _lock(home / "auth.json.lock"), _lock(home / "auth.lock"):
+        yield
+
+
+def _seed_config(home: Path, profile: Path) -> None:
+    # Copy only presentation/model preferences. A config symlink would share
+    # project trust decisions and could expose per-account environment keys.
+    path = profile / "config.toml"
+    if path.is_symlink():
+        raise CodexError("Refusing a linked Codex profile config.")
+    if not path.exists():
+        settings = read_config(home)
+        lines = ['cli_auth_credentials_store = "file"']
+        for name in ("model", "model_reasoning_effort", "personality", "verbosity"):
+            value = settings.get(name)
+            if isinstance(value, str):
+                lines.append(f"{name} = {json.dumps(value, ensure_ascii=False)}")
+        atomic_write_text(path, "\n".join(lines) + "\n", follow_symlinks=False)
+    check_storage(profile)
+
+
+def _env(home: Path) -> dict[str, str]:
+    env = dict(os.environ, CODEX_HOME=str(home))
+    for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        env.pop(name, None)
+    return env
+
+
+class Store:
+    def __init__(self) -> None:
+        self.home = codex_home()
+        self.root = self.home / ".cswap"
+        self.index = self.root / "accounts.json"
+        self.journal = self.root / "switch.json"
+        self._reservation = self.root / "hot-reload.json"
+        self.accounts: list[Account] = []
+
+    def profile(self, uid: str) -> Path:
+        if not isinstance(uid, str) or not re.fullmatch("[0-9a-f]{64}", uid):
+            raise CodexError("Invalid Codex account ID.")
+        path = self.root / uid
+        if is_link(path):
+            raise CodexError("Refusing a linked Codex profile.")
+        return path
+
+    @contextmanager
+    def locked(self):
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_dir(self.root)
+        with _lock(self.root / "accounts.lock"):
+            # Do not race a development build operating on this same store.
+            if self._reservation.exists():
+                lease = _read_json(self._reservation)
+                if not isinstance(lease, dict) or type(lease.get("pid")) is not int:
+                    raise CodexError("Invalid Codex switch reservation.")
+                if is_pid_alive(lease["pid"]):
+                    raise CodexError("Another Codex switch is in progress. Retry shortly.")
+            try:
+                rows = _read_json(self.index) if self.index.exists() else []
+                if not isinstance(rows, list):
+                    raise ValueError
+                self.accounts = [Account(**row) for row in rows]
+                for a in self.accounts:
+                    self.profile(a.uid)
+                    if (type(a.number) is not int or a.number < 1 or type(a.disabled) is not bool
+                            or not all(isinstance(s, str) and s.isprintable()
+                                       for s in (a.email, a.alias, a.workspace))):
+                        raise ValueError
+                if (len({a.uid for a in self.accounts}) != len(self.accounts)
+                        or len({a.number for a in self.accounts}) != len(self.accounts)):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise CodexError("Invalid Codex account index.") from None
+            if self.journal.exists():
+                with _auth_locks(self.home):
+                    self._recover()
+            yield
+
+    @contextmanager
+    def _profile_locks(self, *uids: str | None):
+        # The index and live home come first. Lock saved homes in ID order.
+        with ExitStack() as stack:
+            for uid in sorted({uid for uid in uids if uid is not None}):
+                profile = self.profile(uid)
+                _private_dir(profile)
+                self._idle(profile)
+                stack.enter_context(_auth_locks(profile))
+            yield
+
+    def _save(self) -> None:
+        atomic_write_text(self.index, json.dumps([asdict(a) for a in self.accounts], indent=2),
+                          follow_symlinks=False)
+
+    def resolve(self, name: str) -> Account:
+        matches = [a for a in self.accounts if name and name.casefold() in
+                   (str(a.number), a.alias.casefold(), a.email.casefold())]
+        if len(matches) > 1:
+            raise CodexError("Multiple Codex workspaces match. Use a slot or alias.")
+        if not matches:
+            raise CodexError("Unknown Codex account. See 'cswap codex list'.")
+        return matches[0]
+
+    def _set_alias(self, account: Account, alias: str) -> None:
+        if alias and not re.fullmatch(r"[\w][\w.-]{0,63}", alias):
+            raise CodexError("Use letters, digits, underscores, dots or hyphens for an alias.")
+        if alias and (alias.isdecimal() or any(a != account and a.alias.casefold() == alias.casefold()
+                                             for a in self.accounts)):
+            raise CodexError("Codex alias is numeric or already taken.")
+        account.alias = alias
+
+    def _register(self, login: Login, alias: str, *, live: bool) -> Account:
+        account = next((a for a in self.accounts if a.uid == login.uid), None)
+        profile = self.profile(login.uid)
+        _private_dir(profile)
+        self._idle(profile)
+        with _auth_locks(profile):
+            return self._save_login(profile, account, login, alias, live=live)
+
+    def _save_login(self, profile: Path, account: Account | None, login: Login,
+                    alias: str, *, live: bool) -> Account:
+        existing = Login.read(profile)
+        if existing and (live or not account or existing.uid != login.uid):
+            raise CodexError("Conflicting saved Codex login. Refusing to overwrite it.")
+        new_account = account is None
+        if not account:
+            number = max((a.number for a in self.accounts), default=0) + 1
+            account = Account(number, login.uid, login.email, login.workspace)
+            self.accounts.append(account)
+        if alias:
+            self._set_alias(account, alias)
+        if live:
+            self._save()
+            return account
+        path = profile / "auth.json"
+        if new_account:
+            self._record_edit(account, "register")
+        atomic_write_bytes(path, login.raw, follow_symlinks=False)
+        try:
+            self._save()
+        except OSError:
+            if existing:
+                atomic_write_bytes(path, existing.raw, follow_symlinks=False)
+            else:
+                path.unlink()
+            raise
+        if new_account:
+            self.journal.unlink()
+        return account
+
+    def add(self, alias: str = "") -> Account:
+        check_storage(self.home)
+        with self.locked(), _auth_locks(self.home):
+            login = Login.read(self.home)
+            if not login:
+                raise CodexError("No file-backed Codex login. Use 'cswap codex login'.")
+            return self._register(login, alias, live=True)
+
+    def login(self, target: str | None, alias: str, method: str | None, key: str | None) -> Account:
+        # Don't hold any lock across the browser/device flow. Check the selected
+        # slot again afterwards in case someone removed or changed it meanwhile.
+        with self.locked():
+            expected = self.resolve(target).uid if target else None
+        with tempfile.TemporaryDirectory(dir=self.root, prefix="signin-") as scratch:
+            home = Path(scratch)
+            cmd = ["codex", "login", "-c", 'cli_auth_credentials_store="file"']
+            if method:
+                cmd.append(method)
+            result = subprocess.run(cmd, env=_env(home), input=key, text=True, cwd=home)
+            if result.returncode:
+                raise CodexError("Codex login failed or was cancelled.")
+            login = Login.read(home)
+            if not login or (expected and login.uid != expected):
+                raise CodexError("Codex returned no matching file-backed login. Nothing changed.")
+            with self.locked(), _auth_locks(self.home):
+                if target and self.resolve(target).uid != expected:
+                    raise CodexError("Codex account changed during sign-in.")
+                current = Login.read(self.home)
+                if current and current.uid == login.uid:
+                    raise CodexError("Already live. Use 'cswap codex add' or sign in with plain Codex.")
+                if not target and any(a.uid == login.uid for a in self.accounts):
+                    raise CodexError("Already saved. Use 'cswap codex login <slot>' to replace it.")
+                return self._register(login, alias, live=False)
+
+    def _idle(self, profile: Path) -> None:
+        pid_file = profile / "run.pid"
+        if pid_file.exists():
+            pid = _read_json(pid_file)
+            if not isinstance(pid, int) or pid < 2 or is_pid_alive(pid):
+                raise CodexError("This Codex account is running. Close that session first.")
+            pid_file.unlink()
+
+    def _record_edit(self, account: Account, action: str) -> None:
+        # Recovery needs only the ID: restore an interrupted registration
+        # without an alias, or finish removal if the credential is gone.
+        atomic_write_text(self.journal, json.dumps({"action": action, "uid": account.uid}),
+                          follow_symlinks=False)
+
+    def _recover(self) -> None:
+        txn = _read_json(self.journal)
+        if isinstance(txn, dict) and txn.get("action") in ("register", "remove"):
+            uid = txn.get("uid")
+            profile = self.profile(uid)
+            with self._profile_locks(uid):
+                saved = Login.read(profile)
+                live = Login.read(self.home)
+                if (saved and saved.uid != uid) or (live and live.uid == uid):
+                    raise CodexError("Codex login changed during recovery. No files removed.")
+                account = next((a for a in self.accounts if a.uid == uid), None)
+                if txn["action"] == "register" and saved and not account:
+                    number = max((a.number for a in self.accounts), default=0) + 1
+                    self.accounts.append(Account(number, uid, saved.email, saved.workspace))
+                    self._save()
+                elif txn["action"] == "remove" and not saved and account:
+                    self.accounts.remove(account)
+                    self._save()
+                self.journal.unlink()
+            return
+        if not isinstance(txn, dict) or not {"from", "to"} <= txn.keys():
+            raise CodexError("Invalid Codex switch journal.")
+        old, new = txn["from"], txn["to"]
+        if not isinstance(new, str) or (old is not None and not isinstance(old, str)):
+            raise CodexError("Invalid Codex switch journal.")
+        with self._profile_locks(old, new):
+            self._recover_switch(old, new)
+
+    def _recover_switch(self, old: str | None, new: str) -> None:
+        source = self.profile(new) / "auth.json"
+        live = Login.read(self.home)
+        if live and live.uid == new and not source.exists():
+            self.journal.unlink()
+            return
+        if (live.uid if live else None) == old and source.exists():
+            if old:
+                staged = self.profile(old) / "auth.json"
+                if staged.exists():
+                    if staged.is_symlink() or staged.read_bytes() != live.raw:
+                        raise CodexError("Codex login changed during recovery. No files removed.")
+                    staged.unlink()
+            self.journal.unlink()
+            return
+        raise CodexError("Cannot safely recover interrupted Codex switch. No files removed.")
+
+    def _pick(self, target: str | None, old: str | None) -> Account:
+        if target:
+            account = self.resolve(target)
+        else:
+            start = next((i + 1 for i, a in enumerate(self.accounts) if a.uid == old), 0)
+            ordered = self.accounts[start:] + self.accounts[:start]
+            account = next((a for a in ordered if not a.disabled and a.uid != old), None)
+            if not account:
+                raise CodexError("No other enabled Codex accounts.")
+        return account
+
+    def switch(self, target: str | None = None, *, expected: str | None = None) -> Account:
+        check_storage(self.home)
+        with self.locked(), _auth_locks(self.home):
+            live = Login.read(self.home)
+            old = live.uid if live else None
+            if old and not any(a.uid == old for a in self.accounts):
+                raise CodexError("Unmanaged Codex login. Run 'cswap codex add' before switching.")
+            account = self._pick(target, old)
+            if expected and account.uid != expected:
+                raise CodexError("Codex account changed. Refresh and try again.")
+            if account.uid == old:
+                return account
+            profile = self.profile(account.uid)
+            self._idle(profile)
+            if not profile.is_dir():
+                raise CodexError("Missing Codex profile. Sign in again.")
+            with self._profile_locks(old, account.uid):
+                incoming = Login.read(profile)
+                if not incoming or incoming.uid != account.uid:
+                    raise CodexError("Missing or mismatched Codex login. Sign in again.")
+                if live:
+                    outgoing = self.profile(old)
+                    if Login.read(outgoing):
+                        raise CodexError("Conflicting Codex logins. Refusing to overwrite either.")
+                atomic_write_text(self.journal, json.dumps({"from": old, "to": account.uid}),
+                                  follow_symlinks=False)
+                try:
+                    if live:
+                        atomic_write_bytes(outgoing / "auth.json", live.raw, follow_symlinks=False)
+                    source = profile / "auth.json"
+                    source.chmod(0o600)
+                    os.replace(source, self.home / "auth.json")
+                except BaseException:
+                    self._recover_switch(old, account.uid)
+                    raise
+                self.journal.unlink()
+                return account
+
+    def edit(self, target: str, action: str, alias: str = "", *, expected: str | None = None) -> Account:
+        with self.locked():
+            account = self.resolve(target)
+            if expected and account.uid != expected:
+                raise CodexError("Codex account changed. Try again.")
+            if action == "remove":
+                profile = self.profile(account.uid)
+                with _auth_locks(self.home), self._profile_locks(account.uid):
+                    live = Login.read(self.home)
+                    if live and live.uid == account.uid:
+                        raise CodexError("Switch away from the live Codex account first.")
+                    saved = Login.read(profile)
+                    if saved and saved.uid != account.uid:
+                        raise CodexError("Mismatched login. Refusing to delete it.")
+                    # Unlink only the login, never the conversation history.
+                    self._record_edit(account, "remove")
+                    (profile / "auth.json").unlink(missing_ok=True)
+                    self.accounts.remove(account)
+                    self._save()
+                    self.journal.unlink()
+                    return account
+            elif action == "alias":
+                self._set_alias(account, alias)
+            elif action in ("disable", "enable"):
+                account.disabled = action == "disable"
+            else:
+                raise CodexError("Unknown Codex account action.")
+            self._save()
+            return account
+
+    def run(self, target: str, args: list[str]) -> int:
+        # Never interpret arbitrary subcommands or config overrides in a
+        # home that contains the only copy of a saved login.
+        if args and args != ["--version"]:
+            if args[0] != "exec":
+                raise CodexError("Use an interactive session or 'exec [--json] [prompt]'.")
+            prompt = args[2:] if args[1:2] == ["--json"] else args[1:]
+            if len(prompt) > 1 or (prompt and prompt[0].startswith("-")):
+                raise CodexError("Expected 'exec [--json] [prompt]' without config overrides.")
+            if prompt:
+                args = [*args[:-1], "--", *prompt]
+        with self.locked():
+            account = self.resolve(target)
+            profile = self.profile(account.uid)
+            self._idle(profile)
+            live = Login.read(self.home)
+            if live and live.uid == account.uid:
+                raise CodexError("Use plain 'codex' for the live login or switch away first.")
+            login = Login.read(profile)
+            if not login or login.uid != account.uid:
+                raise CodexError("Missing or mismatched login. Sign in again.")
+            _seed_config(self.home, profile)
+            pid_file = profile / "run.pid"
+            atomic_write_text(pid_file, "0", follow_symlinks=False)
+            try:
+                child = subprocess.Popen(["codex", "--no-daemon", *args], env=_env(profile))
+            except OSError:
+                pid_file.unlink()
+                raise
+            atomic_write_text(pid_file, str(child.pid), follow_symlinks=False)
+        try:
+            return child.wait()
+        finally:
+            if child.poll() is not None:
+                with self.locked():
+                    if pid_file.exists() and _read_json(pid_file) == child.pid:
+                        pid_file.unlink()

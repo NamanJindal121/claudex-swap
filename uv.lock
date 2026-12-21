@@ -3,8 +3,8 @@ revision = 5
 requires-python = ">=3.12"
 
 [[package]]
-name = "claude-swap"
-version = "1.8.0b1"
+name = "cross-swap"
+version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "textual" },

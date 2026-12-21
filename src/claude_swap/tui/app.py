@@ -17,7 +17,9 @@ from textual.binding import Binding
 from textual.reactive import reactive
 from textual.worker import WorkerState
 
-from claude_swap import printer
+from claude_swap import codex, printer
+from claude_swap.codex import daemon, views as codex_views
+from claude_swap.codex.store import Store
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import load_settings, load_ui_settings, set_setting
@@ -32,7 +34,7 @@ from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT
 class CswapApp(App):
     """claude-swap interactive dashboard."""
 
-    TITLE = "claude-swap"
+    TITLE = "cross-swap"
     CSS_PATH = "cswap.tcss"
     # No command palette: actions live in the dashboard's nested menu, in
     # their own context — not in a global searchable list.
@@ -46,6 +48,7 @@ class CswapApp(App):
     # second.
     SNAPSHOT_AGE_NOTE_S = 60.0
 
+    codex_view: reactive[dict | None] = reactive(None)
     snapshot: reactive[AccountsSnapshot | None] = reactive(None)
     refresh_status: reactive[str] = reactive("")
     busy: reactive[bool] = reactive(False)
@@ -56,12 +59,16 @@ class CswapApp(App):
         *,
         start: str = "dashboard",
         detected: str | None = None,
+        include_codex: bool = True,
     ) -> None:
         super().__init__()
         self.switcher = switcher
         self._start = start  # "dashboard" | "watch" (`cswap watch`)
         self._detected = detected  # terminal background sensed pre-driver, or None
         self.source = SnapshotSource(switcher)
+        self._codex_refreshing = False
+        self._include_codex = include_codex
+        self._codex_cache = {}
         self._store_only = False
         self._full_next = False
         self._normal_refreshing = False
@@ -112,6 +119,12 @@ class CswapApp(App):
         one store-only lane. Auto mode already has an engine fetching, so it
         launches only store-only snapshots.
         """
+        if self._include_codex and not self._codex_refreshing and not self._store_only:
+            self._codex_refreshing = True
+            self.run_worker(
+                partial(self._codex_refresh, self._full_next), thread=True,
+                group="codex-refresh", exit_on_error=False,
+            )
         if self._store_only:
             self._start_store_refresh()
         elif not self._normal_refreshing:
@@ -119,6 +132,16 @@ class CswapApp(App):
             self._start_normal_refresh(full=full)
         else:
             self._start_store_refresh()
+
+    def _codex_refresh(self, full: bool) -> None:
+        view = None
+        if codex.configured():
+            view = codex_views.snapshot(cache=self._codex_cache, full=full, internal=True)
+        self.call_from_thread(self._apply_codex, view)
+
+    def _apply_codex(self, view: dict | None) -> None:
+        self._codex_refreshing = False
+        self.codex_view = view
 
     def _start_normal_refresh(self, *, full: bool) -> None:
         if self._normal_refreshing:
@@ -222,7 +245,9 @@ class CswapApp(App):
     def on_worker_state_changed(self, event) -> None:
         if event.state is not WorkerState.ERROR:
             return
-        if event.worker.group in {"refresh-normal", "refresh-store"}:
+        if event.worker.group == "codex-refresh":
+            self._apply_codex({"accounts": [], "error": "Codex refresh failed."})
+        elif event.worker.group in {"refresh-normal", "refresh-store"}:
             if event.worker.group == "refresh-normal":
                 self._normal_refreshing = False
                 self._normal_started_at = None
@@ -273,6 +298,14 @@ class CswapApp(App):
             self.push_screen(OutputModal(f"{label} — failed", result.output))
             return
         payload = result.payload or {}
+        if "codexRestart" in payload:
+            uid = payload["codexRestart"]
+            self.push_screen(
+                ConfirmModal(daemon.PROMPT + "\n\nIf you cancel, use `codex --no-daemon`.",
+                             title="Codex login selected on disk", yes_label="Restart"),
+                partial(self._restart_codex, uid),
+            )
+            return
         if "switched" in payload:
             if payload.get("switched"):
                 to = payload.get("to") or {}
@@ -288,6 +321,23 @@ class CswapApp(App):
             self.notify(result.first_line)
 
     # -- account operations ----------------------------------------------------
+
+    def _restart_codex(self, uid: str, confirmed: bool | None) -> None:
+        def restart():
+            daemon.restart(uid)
+            print("Codex server restarted. Open Codex and check /status.")
+
+        if confirmed:
+            self._start_action("Restart Codex server", restart)
+
+    def do_switch_codex(self, number: str, uid: str) -> None:
+        def activate():
+            account = Store().switch(number, expected=uid)
+            if daemon.running():
+                return {"codexRestart": uid}
+            return {"switched": True, "to": {"email": f"Codex · {account.label}"}}
+
+        self._start_action(f"Switch to Codex account {number}", activate)
 
     def do_switch(self, number: str) -> None:
         self._start_action(

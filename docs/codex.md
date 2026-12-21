@@ -1,0 +1,54 @@
+# Codex CLI accounts
+
+This fork adds Codex to `cswap`. From the checkout, use `uv run cswap` in place of `cswap` below. The upstream PyPI package does not include this integration.
+
+## First switch
+
+If you already use Codex, **save your current login before you switch**. Use `cswap codex login` for the next account, not `codex logout` or another plain `codex login`. Replacing the live login outside cswap can lose the only copy of that login.
+
+```bash
+cswap codex add --alias personal   # register the login used by plain codex
+cswap codex login --alias work     # browser sign-in without disturbing personal
+cswap list                         # Claude Code first, then Codex
+cswap codex switch work            # close plain Codex sessions before switching
+codex login status                 # check the login method in the live home
+cswap status                       # check both active accounts and their usage
+cswap codex switch personal
+```
+
+No live login yet? Skip `add`, use `cswap codex login --alias personal`, then `cswap codex switch personal`. A new `login` does not activate the account. `--device-auth` uses Codex's device flow. `--with-api-key` reads a key from stdin or a hidden prompt. Do not put a key in the command line.
+
+## If `/status` shows the previous login
+
+`cswap` marks the active login **on disk**. Codex can reuse a shared app server that still has the previous login in memory, even after you quit the terminal UI. To check the disk login without disturbing existing sessions, run `codex --no-daemon` and use `/status` before sending a prompt.
+
+After saving any active work, run `codex app-server daemon restart` to reload the login for normal launches. Interactive switches offer to restart a running server; declining leaves the selection on disk. `cswap codex switch work --restart-daemon` opts in without a prompt. A restart can interrupt other clients. List and status warn if the login file appears newer than the server socket; this is a hint, not a live account check.
+
+## Choosing an account
+
+Slots and aliases are local to each provider. Use a number, alias, or exact email. For two workspaces with the same email, choose the number or give each an alias. A bare `cswap switch` and all existing account-changing commands still act on Claude Code.
+
+| Command | Effect |
+|---|---|
+| `cswap codex switch` | Rotate to the next enabled Codex login. |
+| `cswap switch --provider codex 2` | Same as `cswap codex switch 2`. An explicit target can be disabled. |
+| `cswap codex disable 2` / `enable 2` | Skip or include that slot during manual rotation. |
+| `cswap codex alias 2 work` | Name or rename a login. Use `alias 2 --unset` to clear it. |
+| `cswap codex login 2` | Sign in again to the same inactive account and workspace. |
+| `cswap codex run work -- exec "Summarize the tests"` | Run an inactive login without changing the live login. |
+| `cswap codex remove 2` | Forget an inactive login after confirmation. Does not revoke access or delete conversations. |
+
+`list`, `status`, `alias`, the dashboard and `watch` show Claude first and Codex second once Codex is configured. Use `cswap claude list` or `cswap codex list` for one service. Both prefixes work with `status`, `alias`, `add`, `login`, `switch`, `remove`, `enable`, `disable` and `run`. Scripts can still use `--provider claude` or `--provider codex` with `list`, `status`, `alias`, `switch`, `remove`, `enable` and `disable`.
+
+Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard press `s`, choose a Codex row and press Enter. The same keys switch accounts from `watch`. The dashboard's add, remove, disable and auto-switch controls are for Claude; use the Codex commands above for those account changes. Claude's auto-switch, menu bar, import/export, purge and directory mappings remain Claude-only.
+
+## Usage
+
+For registered ChatGPT logins, cswap reads the primary and secondary limits directly from the ChatGPT usage endpoint. The list, status, dashboard, watch and switch views use the same bars and reset countdowns as Claude. The filled part shows percent used, the track shows what remains, and the labels use the actual window lengths. Codex has no automatic switch threshold, so its bars omit that tick. Narrow terminals and piped output use text rows instead. The dashboard reuses readings for up to a minute; press `f` to refresh. This is a best-effort internal interface, not a billing API. A missing window, offline service, expired token or API-key login does not mean zero usage. cswap never refreshes Codex credentials itself; use Codex or sign in again if necessary. No usage request is made for API keys.
+
+## Storage and concurrency
+
+- The live Codex home is `$CODEX_HOME`, defaulting to `~/.codex`. Managing the live login requires a single, file-backed `auth.json` (ChatGPT or API key). Explicit `keyring`, `auto`, `ephemeral`, linked auth files and multi-session documents are unsupported. cswap does not change your live Codex config or OS keyring. Do not use this integration with centrally enforced authentication settings or custom endpoints.
+- The index is `$CODEX_HOME/.cswap/accounts.json`. Saved credentials are in `$CODEX_HOME/.cswap/<account-id>/auth.json`. Login uses a temporary `.cswap/signin-*/` home. The index contains identifiers and display information, not login tokens. **Protect the whole directory like a password**: inactive logins are plaintext Codex files. On POSIX the managed directories are 0700 and credentials are 0600. On Windows use a private user directory. `cswap purge` does not remove Codex profiles.
+- The live account's credential lives in the normal `auth.json`, not a second active copy in a profile. Close plain Codex and IDE clients before switching and start a new session afterwards. Native write locks guard the file update, not the lifetime of an external client. Existing processes may retain the old login. Environment overrides and remote servers can also select a different account.
+- `run` uses a persistent, isolated `CODEX_HOME` and requires Codex with `--no-daemon`. Use an interactive session or `-- exec [--json] [prompt]`. Arbitrary subcommands and configuration overrides are not forwarded. Do not sign out or change accounts inside this session. Different inactive accounts can run in parallel. A running profile cannot be switched, replaced, removed or run again through cswap. For the active account just run `codex`. Isolated profiles start with selected model and presentation preferences, not shared history, project trust, or MCP configuration. Ordinary switches use the normal home, **including its existing conversation history**. They are not a data isolation boundary.

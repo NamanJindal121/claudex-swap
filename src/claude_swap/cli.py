@@ -10,7 +10,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, codex, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
@@ -1536,7 +1536,7 @@ def _config_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="cswap config",
         description=(
-            "Read and edit claude-swap settings (settings.json in the "
+            "Read and edit cross-swap settings (settings.json in the "
             "backup root)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1792,12 +1792,12 @@ def _menubar_extra_missing() -> str | None:
 
     method = _detect_install_method()
     if method == "uv":
-        remedy = "uv tool install --force 'claude-swap[menubar]'"
+        remedy = "uv tool install --force '.[menubar]'"
     elif method == "pipx":
-        remedy = "pipx install --force 'claude-swap[menubar]'"
+        remedy = "pipx install --force '.[menubar]'"
     else:
-        remedy = "pip install 'claude-swap[menubar]'"
-    return f"The menu bar needs the 'menubar' extra. Install it with: {remedy}"
+        remedy = "pip install '.[menubar]'"
+    return f"The menu bar needs the 'menubar' extra. From the cross-swap checkout, run: {remedy}"
 
 
 def _menubar_foreground(switcher, service_pid: int | None, *, worker: bool) -> int:
@@ -2004,7 +2004,9 @@ def main() -> None:
     """Main entry point for the CLI."""
     force_utf8_output()
     _use_native_tls()
-    argv = sys.argv[1:]
+    from claude_swap.codex import cli as codex_cli
+
+    provider, argv = codex_cli.select_provider(sys.argv[1:])
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -2016,6 +2018,10 @@ def main() -> None:
     except Exception:
         pass  # theme is cosmetic; never block the CLI on it
 
+    if provider == "codex":
+        codex_cli.main(argv, _prog_name())
+        return
+
     # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
     if argv and argv[0] == "run":
         _run_command(argv[1:])
@@ -2026,8 +2032,8 @@ def main() -> None:
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
         return  # only reachable in tests where sys.exit is mocked
-    if len(sys.argv) > 1 and sys.argv[1] == "config":
-        _config_command(sys.argv[2:])
+    if argv and argv[0] == "config":
+        _config_command(argv[1:])
         return
     if argv and argv[0] == "map":
         _map_command(argv[1:])
@@ -2046,6 +2052,8 @@ def main() -> None:
         return
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
+        if len(argv) == 1 and provider is None and codex.configured():
+            codex_cli.list_aliases()
         return
     if argv and argv[0] == "threshold":
         _threshold_command(argv[1:])
@@ -2071,10 +2079,22 @@ def main() -> None:
     # keeps working unchanged.
     argv = _translate_subcommand(argv)
 
+    prog = _prog_name()
+    if provider == "claude":
+        prog += " claude"
+        intro = "Multi-Account Switcher for Claude Code"
+    else:
+        intro = """Multi-Account Switcher for Claude Code and Codex
+
+  %(prog)s list, status, alias, tui and watch show both services.
+  %(prog)s claude <command>            Claude Code only (default for account changes)
+  %(prog)s codex <command>             Codex only (see %(prog)s codex --help)
+  %(prog)s list --provider claude      same as %(prog)s claude list; also accepts codex"""
+
     parser = argparse.ArgumentParser(
-        prog=_prog_name(),
+        prog=prog,
         usage="%(prog)s <command> [args] [options]",
-        description="""Multi-Account Switcher for Claude Code
+        description=intro + """
 
 Commands:
   %(prog)s help                       show this help
@@ -2118,8 +2138,8 @@ Commands:
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
-  %(prog)s upgrade                    self-upgrade to latest
-  %(prog)s purge                      remove all claude-swap data
+  %(prog)s upgrade                    show GitHub update instructions
+  %(prog)s purge                      remove Claude account backups and settings
 
 Aliases: ls=list  rm=remove  update=upgrade""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2565,6 +2585,16 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # JSON-capable commands return a payload; the CLI is the single point that
     # serializes it (so no command writes JSON to stdout itself).
     payload: dict | None = None
+    combined = (args.list or args.status) and provider is None and codex.configured()
+    if combined:
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Do not make the Claude view wait for a Codex quota request.
+        pool = ThreadPoolExecutor(max_workers=1)
+        codex_view = pool.submit(codex_cli.snapshot, status=args.status, internal=not args.json)
+        pool.shutdown(wait=False)
+        if not args.json:
+            print(bolded("Claude Code"))
     try:
         switcher = ClaudeAccountSwitcher(
             debug=args.debug, interactive=_person_at_terminal(args)
@@ -2599,6 +2629,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             switcher.set_account_disabled(args.disable_account, True)
         elif args.enable_account is not None:
             switcher.set_account_disabled(args.enable_account, False)
+        elif args.list and combined and not args.json and not switcher.sequence_file.exists():
+            # A combined view must not block on Claude's first-run add prompt.
+            print(dimmed("No managed Claude accounts. Use 'cswap add'."))
         elif args.list:
             payload = switcher.list_accounts(
                 show_token_status=args.token_status,
@@ -2660,14 +2693,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             from claude_swap.transfer import import_usage
 
             import_usage(switcher, args.import_usage, hold_s=args.hold)
-        elif args.tui:
+        elif args.tui or args.watch:
             from claude_swap.tui import run as tui_run
 
-            sys.exit(tui_run(switcher))
-        elif args.watch:
-            from claude_swap.tui import run as tui_run
-
-            sys.exit(tui_run(switcher, start="watch"))
+            options = {"start": "watch"} if args.watch else {}
+            if provider == "claude":
+                options["include_codex"] = False
+            sys.exit(tui_run(switcher, **options))
         elif args.menubar:
             if sys.platform != "darwin":
                 error("The menu bar is only available on macOS.")
@@ -2688,9 +2720,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         # In JSON mode keep stdout pure JSON: emit the structured error envelope
         # there (exit 1) instead of a red stderr line.
         if args.json:
-            print(json.dumps(error_envelope(e), indent=2))
+            failure = error_envelope(e)
+            if combined:
+                failure["codex"] = codex_view.result()
+            print(json.dumps(failure, indent=2))
         else:
             error(f"Error: {e}")
+            if combined:
+                print("\n" + codex_cli.text(codex_view.result(), status=args.status))
         sys.exit(1)
     except KeyboardInterrupt:
         # Route the cancellation note to stderr in JSON mode so stdout stays
@@ -2701,6 +2738,12 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         )
         sys.exit(130)
 
+    if combined:
+        view = codex_view.result()
+        if args.json and payload is not None:
+            payload = {**payload, "codex": view}
+        else:
+            print("\n" + codex_cli.text(view, status=args.status))
     if args.json and payload is not None:
         print(json.dumps(payload, indent=2))
 
