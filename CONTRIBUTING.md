@@ -1,4 +1,4 @@
-# Contributing to cross-swap
+# Contributing to claudex-swap
 
 Bug reports, ideas, documentation fixes and code are welcome.
 
@@ -21,7 +21,7 @@ For a new feature, a new flag or a change to how something is meant to behave, p
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/). It installs the right Python for you.
 
 ```bash
-# From the root of your cross-swap checkout:
+# From the root of your claudex-swap checkout:
 uv sync
 uv run cswap help
 ```

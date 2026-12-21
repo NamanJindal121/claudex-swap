@@ -1536,7 +1536,7 @@ def _config_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="cswap config",
         description=(
-            "Read and edit cross-swap settings (settings.json in the "
+            "Read and edit claudex-swap settings (settings.json in the "
             "backup root)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1797,7 +1797,7 @@ def _menubar_extra_missing() -> str | None:
         remedy = "pipx install --force '.[menubar]'"
     else:
         remedy = "pip install '.[menubar]'"
-    return f"The menu bar needs the 'menubar' extra. From the cross-swap checkout, run: {remedy}"
+    return f"The menu bar needs the 'menubar' extra. From the claudex-swap checkout, run: {remedy}"
 
 
 def _menubar_foreground(switcher, service_pid: int | None, *, worker: bool) -> int:

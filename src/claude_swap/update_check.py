@@ -440,7 +440,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     from claude_swap.printer import accent, error, warning
 
     if DISTRIBUTION != "claude-swap":
-        print("cross-swap is distributed on GitHub, not PyPI. No changes made.\n"
+        print("claudex-swap is distributed on GitHub, not PyPI. No changes made.\n"
               "Install the latest release wheel with: uv tool install --reinstall <wheel-path>\n"
               "For a source checkout, update the checkout and run: uv sync --locked")
         return 0

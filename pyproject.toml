@@ -1,6 +1,6 @@
 [project]
-name = "cross-swap"
-version = "0.1.0"
+name = "claudex-swap"
+version = "0.1.1"
 description = "Multi-account switcher for Claude Code and Codex CLI"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -8,7 +8,7 @@ dependencies = [
     "textual>=8.2.8,<9",
     "truststore>=0.10.4",
 ]
-authors = [{name = "Cross-swap contributors"}, {name = "Onur Cetinkol (original claude-swap)"}]
+authors = [{name = "Claudex-swap contributors"}, {name = "Onur Cetinkol (original claude-swap)"}]
 license = {text = "MIT"}
 keywords = ["claude", "claude-code", "codex", "account-switcher", "cli"]
 classifiers = [
@@ -31,9 +31,13 @@ classifiers = [
 menubar = ["rumps>=0.4.0"]
 
 [project.urls]
+Homepage = "https://github.com/NamanJindal121/claudex-swap"
+Repository = "https://github.com/NamanJindal121/claudex-swap"
+Issues = "https://github.com/NamanJindal121/claudex-swap/issues"
 Upstream = "https://github.com/realiti4/claude-swap"
 
 [project.scripts]
+claudex-swap = "claude_swap.cli:main"
 cross-swap = "claude_swap.cli:main"
 claude-swap = "claude_swap.cli:main"
 cswap = "claude_swap.cli:main"

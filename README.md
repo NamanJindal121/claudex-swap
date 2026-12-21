@@ -1,34 +1,34 @@
 <!-- README rule: say what the user can do, give a minimal example, and mention only caveats that change their decision.
      Mechanics go in docs/, rationale in the PR. When behavior changes, edit the existing text instead of appending. -->
 
-# Cross-Swap
+# Claudex-Swap
 
-[![CI](https://github.com/NamanJindal121/cross-swap/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NamanJindal121/cross-swap/actions/workflows/ci.yml)
+[![CI](https://github.com/NamanJindal121/claudex-swap/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NamanJindal121/claudex-swap/actions/workflows/ci.yml)
 
 **Claude Code and Codex usage in one terminal.**
 
 Monitor usage limits, track reset times, and switch between multiple accounts without juggling logins. Even with one login per service, you can see both without switching.
 
-![Example of cswap list with two Claude Code accounts and one Codex account, showing usage percentages and reset countdowns](assets/cross-swap-list.png)
+![Example of cswap list with two Claude Code accounts and one Codex account, showing usage percentages and reset countdowns](assets/claudex-swap-list.png)
 
 ## Installation
 
-Cross-Swap builds on [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol, adding Codex and combined usage views. **Already using the original?** Both install `cswap` and `claude-swap` and share Claude credentials, settings and locks. Do not force an overwrite or run both at once. [Uninstall just the old tool](#uninstall) first.
+Claudex-Swap builds on [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol, adding Codex and combined usage views. **Already using the original?** Both install `cswap` and `claude-swap` and share Claude credentials, settings and locks. Do not force an overwrite or run both at once. [Uninstall just the old tool](#uninstall) first.
 
-Requirements: Python 3.12+, Git and [uv](https://docs.astral.sh/uv/). Install release `v0.1.0`:
+Requirements: Python 3.12+, Git and [uv](https://docs.astral.sh/uv/). Install release `v0.1.1`:
 
 ```bash
-uv tool install git+https://github.com/NamanJindal121/cross-swap.git@v0.1.0
+uv tool install git+https://github.com/NamanJindal121/claudex-swap.git@v0.1.1
 ```
 
 <details>
 <summary>pipx or a downloadable wheel</summary>
 
 ```bash
-pipx install git+https://github.com/NamanJindal121/cross-swap.git@v0.1.0
+pipx install git+https://github.com/NamanJindal121/claudex-swap.git@v0.1.1
 ```
 
-Without Git, download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/cross-swap/releases/tag/v0.1.0). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./cross_swap-0.1.0-py3-none-any.whl`.
+Without Git, download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/claudex-swap/releases/tag/v0.1.1). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./claudex_swap-0.1.1-py3-none-any.whl`.
 
 </details>
 
@@ -53,7 +53,7 @@ cswap list
 
 ### Updating
 
-Install a newer release by changing the tag in the install command (`uv tool install --reinstall` or `pipx install --force` for an existing Cross-Swap installation only). `cswap upgrade` prints instructions without installing anything. Do not install `claude-swap` from PyPI to update Cross-Swap.
+Install a newer release by changing the tag in the install command. Existing installations from `v0.1.0` were distributed as `cross-swap`: uninstall that package with `uv tool uninstall cross-swap` (or `pipx uninstall cross-swap`), then install Claudex-Swap. Account stores and the `cswap` command are unchanged; `cross-swap` remains as a compatibility command. For an existing Claudex-Swap installation, use `uv tool install --reinstall` or `pipx install --force`. `cswap upgrade` prints instructions without installing anything. Do not install `claude-swap` from PyPI to update Claudex-Swap.
 
 ### Codex CLI
 
@@ -110,13 +110,13 @@ cswap watch    # live view, stays open
 
 <img src="assets/cswap-list.png" width="760" alt="cswap list on a terminal: a usage bar per window, coloured by severity, with reset times and the active account marked">
 
-Or let cross-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
+Or let claudex-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
 
 **Note:** You usually don't need to restart — on Linux/Windows the new account is picked up automatically, and on macOS after the Keychain cache expires. To apply it instantly, restart Claude Code or reopen the VS Code extension tab. See [Tips](#tips) for the per-platform details.
 
 ### Automatic switching
 
-Let cross-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
+Let claudex-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
 
 ```bash
 cswap auto                           # foreground loop, polls every 60s
@@ -328,7 +328,7 @@ If several machines share your home directory, run cswap on only one of them at 
 Needs the `menubar` extra (macOS only):
 
 ```bash
-uv tool install '.[menubar]'   # from the cross-swap checkout
+uv tool install '.[menubar]'   # from the claudex-swap checkout
 cswap menubar
 ```
 
@@ -484,17 +484,17 @@ A claude.ai session key (`sk-ant-sid...`, the browser's `sessionKey` cookie) is 
 Stop live sessions and automatic switching first. On macOS, if you installed the menu bar service, run `cswap menubar --uninstall-service` before removing the CLI. Use the package manager that installed the tool:
 
 ```bash
-uv tool uninstall cross-swap
+uv tool uninstall claudex-swap
 # or
-pipx uninstall cross-swap
+pipx uninstall claudex-swap
 ```
 
-When moving from upstream, substitute `claude-swap` for `cross-swap` in the uninstall command. **Do not run `cswap purge` to uninstall.** It deletes shared Claude backups. Removing only the tool keeps saved logins and settings for a later reinstall. Protect the remaining [Claude files](#data-locations) and [Codex profiles](docs/codex.md#storage-and-concurrency); uninstalling does not revoke credentials.
+When moving from upstream, substitute `claude-swap` for `claudex-swap` in the uninstall command. **Do not run `cswap purge` to uninstall.** It deletes shared Claude backups. Removing only the tool keeps saved logins and settings for a later reinstall. Protect the remaining [Claude files](#data-locations) and [Codex profiles](docs/codex.md#storage-and-concurrency); uninstalling does not revoke credentials.
 
 ## Requirements
 
 - Python 3.12+ and the official CLI for each service you use. Codex API keys have no subscription usage display.
-- `v0.1.0` passed GitHub Actions on Linux, macOS and Windows; interactive local testing used Linux under WSL.
+- CI runs on Linux, macOS and Windows; interactive local testing used Linux under WSL.
 
 ## Contributing
 

@@ -271,13 +271,13 @@ def test_expired_and_api_credentials_are_not_sent(store, monkeypatch):
     assert [r["usage"]["state"] for r in result["accounts"]] == ["API key", "login expired"]
 
 
-def test_cross_swap_does_not_offer_or_install_upstream_updates(monkeypatch, capsys):
+def test_claudex_swap_does_not_offer_or_install_upstream_updates(monkeypatch, capsys):
     from claude_swap import update_check
 
     monkeypatch.setattr(update_check, "_detect_install_method", lambda: pytest.fail("upstream updater"))
     assert update_check.check_for_update("0.1.0") is None
     assert update_check.run_self_upgrade() == 0
-    assert "cross-swap" in capsys.readouterr().out
+    assert "claudex-swap" in capsys.readouterr().out
 
 
 def test_combined_views_and_targeted_actions(store, monkeypatch, capsys):

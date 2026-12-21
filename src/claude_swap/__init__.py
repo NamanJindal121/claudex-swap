@@ -2,7 +2,7 @@
 
 from importlib.metadata import version
 
-DISTRIBUTION = "cross-swap"
+DISTRIBUTION = "claudex-swap"
 __version__ = version(DISTRIBUTION)
 
 from claude_swap.switcher import ClaudeAccountSwitcher

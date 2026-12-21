@@ -1,10 +1,10 @@
 # Security
 
-cross-swap stores login credentials. If you find a flaw in how it stores, moves or exposes them, please report it privately and not in a public issue.
+claudex-swap stores login credentials. If you find a flaw in how it stores, moves or exposes them, please report it privately and not in a public issue.
 
 ## What the tool can access
 
-Cross-Swap is an independent local tool, not endorsed by either provider. It can read, copy and replace login credentials. Use only your own authorized accounts. Protect the entire account store, backups and exports. Names, emails, aliases and workspace IDs can appear in output, JSON and logs. Redact those before sharing diagnostics. Do not paste credential files into issues.
+Claudex-Swap is an independent local tool, not endorsed by either provider. It can read, copy and replace login credentials. Use only your own authorized accounts. Protect the entire account store, backups and exports. Names, emails, aliases and workspace IDs can appear in output, JSON and logs. Redact those before sharing diagnostics. Do not paste credential files into issues.
 
 - Claude Code: the live file is normally `~/.claude/.credentials.json` (or under `CLAUDE_CONFIG_DIR`); macOS uses Keychain. See [backup locations](README.md#data-locations). Treat `credentials/*.enc` and recovery copies as secrets, including macOS file fallbacks. Do not assume the extension means encryption.
 - Codex: [live and inactive file locations](docs/codex.md#storage-and-concurrency). These are plaintext. Keep them out of synced or shared folders. Switching is not conversation isolation.
@@ -12,17 +12,17 @@ Cross-Swap is an independent local tool, not endorsed by either provider. It can
 
 ## Network requests
 
-Cross-Swap reads provider data directly over HTTPS. These are not offline counters. Live views can repeat requests. The installed CLIs and browser handle their own authentication, sessions, updates and any configured integrations separately.
+Claudex-Swap reads provider data directly over HTTPS. These are not offline counters. Live views can repeat requests. The installed CLIs and browser handle their own authentication, sessions, updates and any configured integrations separately.
 
 | Destination | Purpose and data |
 |---|---|
-| `https://chatgpt.com/backend-api/wham/usage` | ChatGPT quota windows. Sends the account's bearer access token and workspace ID, not a refresh token or API key. No Codex refresh by Cross-Swap. |
+| `https://chatgpt.com/backend-api/wham/usage` | ChatGPT quota windows. Sends the account's bearer access token and workspace ID, not a refresh token or API key. No Codex refresh by Claudex-Swap. |
 | `https://api.anthropic.com/api/oauth/usage` | Claude usage windows with a bearer credential. |
 | `https://api.anthropic.com/api/oauth/profile` | Claude account identity and plan with a bearer credential. |
 | `https://api.anthropic.com/v1/messages` | Claude rate-limit probes can send a fixed test message requesting one output token. These are real model requests and may consume quota. |
 | `https://platform.claude.com/v1/oauth/token` | Refresh eligible Claude OAuth credentials using a refresh token. |
 
-Git-based installation contacts GitHub and the configured Python package index for dependencies. Cross-Swap does not check the upstream PyPI project for updates. Verify the repository and release before installing.
+Git-based installation contacts GitHub and the configured Python package index for dependencies. Claudex-Swap does not check the upstream PyPI project for updates. Verify the repository and release before installing.
 
 ## Provider restrictions
 
