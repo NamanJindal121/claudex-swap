@@ -12,7 +12,15 @@
 
 When there is a Codex account index, `list --json` and `status --json` retain all Claude fields and add a `codex` object. Use `cswap claude list --json` / `cswap claude status --json` (or `--provider claude`) for the original shape, or `cswap codex list --json` / `cswap codex status --json` for just the nested object.
 
-`codex` has `schemaVersion: 1`, `activeAccountNumber` (string or null) and `accounts`. Status includes only the managed active row. Each row has `number`, `label`, `alias`, `email`, `workspace`, `active`, `disabled` and `usage`. When `usage.state` is `ok`, `usage.windows` contains `seconds`, `usedPercent` and `resetAt` (Unix seconds or null) for each known window. If ChatGPT reports extra limits, `usage.scoped` lists their windows in the same shape plus `name`; a limit with two windows has two entries. An account with only extra limits has an empty `usage.windows`. Other states explain why usage is unavailable. A read error can add `codex.error` without affecting the Claude fields. `cswap codex switch --json` returns `schemaVersion`, `provider` and the selected `to` account metadata, not login material.
+`codex` has `schemaVersion: 1`, `activeAccountNumber` (string or null) and `accounts`. Status includes only the managed active row. Each row has `number`, `label`, `alias`, `email`, `workspace`, `active`, `disabled` and `usage`. When `usage.state` is `ok`, `usage.windows` contains `seconds`, `usedPercent` and `resetAt` (Unix seconds or null) for each known window. If ChatGPT reports extra limits, `usage.scoped` lists their windows in the same shape plus `name`; a limit with two windows has two entries. An account with only extra limits has an empty `usage.windows`. Other states explain why usage is unavailable. The fields below can be added to a row. A read error can add `codex.error` without affecting the Claude fields. `cswap codex switch --json` returns `schemaVersion`, `provider` and the selected `to` account metadata, not login material.
+
+| Field | Present when | Meaning |
+|---|---|---|
+| `plan` | an earlier or current check read the plan | `label` as the human views print it, `tier` as ChatGPT names it, and `fetchedAt`. ChatGPT does not report an expiry here, so there is no `expired`. |
+| `usageFetchedAt`, `usageAgeSeconds` | `usage.state` is `ok` | How old the measurement is. |
+| `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage.state` is not `ok` but an earlier check succeeded | The last numbers and their age. `lastGoodUsage` has the `windows` and `scoped` of `usage`, without a `state`. |
+| `usageError` | `usage.state` is `unavailable` or `rate limited` and the request failed | The failure by kind, e.g. `http-429`, `timeout`, `bad-response`. The login states (`login expired`, `sign in again`, `API key`) are their own reason. |
+| `usageRetryAt` | with `usageError` | Calls before this time repeat the answer without a new request. |
 
 `cswap codex switch --json` never prompts. If a server is running, `daemonRestarted` indicates whether the explicit `--restart-daemon` option restarted it. `list` and `status` may include a `warning` when a daemon appears older than the disk login.
 

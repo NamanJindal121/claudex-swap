@@ -404,6 +404,31 @@ def test_failed_check_keeps_the_last_reading_and_waits(store, server, monkeypatc
     assert "last read" not in views.text(views.snapshot(internal=True))
 
 
+def test_json_adds_plan_age_and_failure(store, pair, server, monkeypatch):
+    base = {"number", "email", "alias", "workspace", "disabled", "label", "active", "usage"}
+    windows = [{"usedPercent": 5, "seconds": 18000, "resetAt": None}]
+    good = views.snapshot()["accounts"][1]
+    assert set(good) - base == {"plan", "usageFetchedAt", "usageAgeSeconds"}
+    assert good["usage"] == {"state": "ok", "windows": windows}
+    assert good["plan"] == {"label": "Plus", "tier": "plus", "fetchedAt": good["usageFetchedAt"]}
+    kept = {"plan", "lastGoodUsage", "lastGoodFetchedAt", "lastGoodAgeSeconds"}
+
+    later(monkeypatch, 600)
+    server.usage_error = TimeoutError()
+    failed = views.snapshot()["accounts"][1]
+    assert set(failed) - base == kept | {"usageError", "usageRetryAt"}
+    assert failed["usage"] == {"state": "unavailable"} and failed["usageError"] == "timeout"
+    assert failed["lastGoodUsage"] == {"windows": windows}
+    assert failed["lastGoodFetchedAt"] == good["usageFetchedAt"] < failed["usageRetryAt"]
+    assert 599 < failed["lastGoodAgeSeconds"] < 610
+
+    later(monkeypatch, 60)
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", expires=0))
+    server.error = 400, {"error": "invalid_grant"}
+    dead = views.snapshot()["accounts"][1]
+    assert set(dead) - base == kept and dead["usage"] == {"state": "sign in again"}
+
+
 def test_extra_limits_are_shown_like_per_model_limits(store, server, monkeypatch):
     from claude_swap.tui.widgets import account_card_text, mini_account_text
 

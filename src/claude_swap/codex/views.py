@@ -25,7 +25,7 @@ from http.client import HTTPException
 
 from claude_swap import oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.json_output import USAGE_API_KEY
+from claude_swap.json_output import USAGE_API_KEY, usage_failure_fields, usage_freshness_fields
 from claude_swap.models import AccountSnapshot, org_tag_shown
 from claude_swap.settings import load_ui_settings
 from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
@@ -161,7 +161,34 @@ def _show(row: dict, state: str, entry: UsageEntry) -> None:
     row["entry"] = entry
     row["usage"] = {"state": state}
     if state == "ok":
-        row["usage"] |= {k: v for k, v in entry.last_good.items() if k in ("windows", "scoped")}
+        row["usage"] |= _limits(entry.last_good)
+
+
+def _limits(reading: dict) -> dict:
+    return {k: v for k, v in reading.items() if k in ("windows", "scoped")}
+
+
+def _plan_label(plan: str) -> str:
+    return plan.replace("_", " ").title()
+
+
+def _json_fields(state: str, entry: UsageEntry) -> dict:
+    """Plan, age and failure, under the names Claude's rows use."""
+    fields = {}
+    if reading := entry.last_good:
+        age = usage_freshness_fields(entry.fetched_at, entry.age_s)
+        if plan := reading.get("plan"):
+            fields["plan"] = {"label": _plan_label(plan), "tier": plan,
+                              "fetchedAt": age["usageFetchedAt"]}
+        if state == "ok":
+            fields |= age
+        else:
+            fields |= {"lastGoodUsage": _limits(reading),
+                       "lastGoodFetchedAt": age["usageFetchedAt"],
+                       "lastGoodAgeSeconds": age["usageAgeSeconds"]}
+    if state in ("unavailable", "rate limited"):  # a login state is its own reason
+        fields |= usage_failure_fields("unavailable", entry.last_error, entry.backoff_until)
+    return fields
 
 
 def _ask(pending: list[tuple[dict, Login]], cache: UsageStore, identities: dict) -> None:
@@ -248,7 +275,8 @@ def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False
 def _finish(result: dict, internal: bool) -> dict:
     if not internal:
         for row in result["accounts"]:
-            del row["uid"], row["entry"]
+            del row["uid"]
+            row |= _json_fields(row["usage"]["state"], row.pop("entry"))
     return result
 
 
@@ -306,8 +334,7 @@ def card(row: dict) -> AccountSnapshot:
     label = row["email"] or ("ChatGPT" if workspace else "API key")
     plan = (entry.last_good or {}).get("plan")
     if plan:
-        name = plan.replace("_", " ").title()
-        plan = {"plan": {"planDisplayName": name}, "fetchedAt": entry.fetched_at}
+        plan = {"plan": {"planDisplayName": _plan_label(plan)}, "fetchedAt": entry.fetched_at}
     return AccountSnapshot(
         number=row["number"], email=label, alias=row["alias"] or "",
         org_name=workspace[:8], org_uuid=workspace, is_active=row["active"],
