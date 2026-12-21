@@ -16,7 +16,8 @@ Claudex-Swap reads provider data directly over HTTPS. These are not offline coun
 
 | Destination | Purpose and data |
 |---|---|
-| `https://chatgpt.com/backend-api/wham/usage` | ChatGPT quota windows. Sends the account's bearer access token and workspace ID, not a refresh token or API key. No Codex refresh by Claudex-Swap. |
+| `https://chatgpt.com/backend-api/wham/usage` | ChatGPT quota windows. Sends the account's bearer access token and workspace ID, not a refresh token or API key. |
+| `https://auth.openai.com/oauth/token` | Renew an expired ChatGPT login for Codex, using its refresh token. The new login replaces the old one in the same file. |
 | `https://api.anthropic.com/api/oauth/usage` | Claude usage windows with a bearer credential. |
 | `https://api.anthropic.com/api/oauth/profile` | Claude account identity and plan with a bearer credential. |
 | `https://api.anthropic.com/v1/messages` | Claude rate-limit probes can send a fixed test message requesting one output token. These are real model requests and may consume quota. |

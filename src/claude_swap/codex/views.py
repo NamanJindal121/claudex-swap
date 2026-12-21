@@ -1,4 +1,4 @@
-"""Read-only Codex snapshots for the terminal and Textual.
+"""Codex snapshots for the terminal and Textual.
 
 Codex's ChatGPT backend uses /wham/usage. Send only a workspace's access
 bearer to that fixed HTTPS origin, never a refresh token or API key. This is
