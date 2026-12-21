@@ -40,7 +40,7 @@ Slots and aliases are local to each provider. Use a number, alias, or exact emai
 
 `list`, `status`, `alias`, the dashboard and `watch` show Claude first and Codex second once Codex is configured. Use `cswap claude list` or `cswap codex list` for one service. Both prefixes work with `status`, `alias`, `add`, `login`, `switch`, `remove`, `enable`, `disable` and `run`. Scripts can still use `--provider claude` or `--provider codex` with `list`, `status`, `alias`, `switch`, `remove`, `enable` and `disable`.
 
-Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard press `s`, choose a Codex row and press Enter. The same keys switch accounts from `watch`. The dashboard's add, remove, disable and auto-switch controls are for Claude; use the Codex commands above for those account changes. Claude's auto-switch, menu bar, import/export, purge and directory mappings remain Claude-only.
+Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard press `s`, choose a Codex row and press Enter. The same keys switch accounts from `watch`, which offers them only when there is another account to switch to. The dashboard's add, remove, disable and auto-switch controls are for Claude; use the Codex commands above for those account changes. Claude's auto-switch, menu bar, import/export, purge and directory mappings remain Claude-only.
 
 ## Usage
 

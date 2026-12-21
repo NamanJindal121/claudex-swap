@@ -551,19 +551,21 @@ class AccountCard(Static):
         palette = Palette.from_theme(self.app.current_theme)
         if self._codex:
             palette = palette.for_codex()
-            # A provider badge stays visible even when the section has scrolled offscreen.
-            from dataclasses import replace
-
-            tag = "Codex"
             emails = [row["email"] for row in (self.app.codex_view or {}).get("accounts", [])]
-            if acc.org_name and org_tag_shown(self.app.org_tag, acc.email, emails):
-                tag += f" · {acc.org_name}"
-            acc = replace(acc, org_name=tag)
+            show_tag = bool(acc.org_name) and org_tag_shown(self.app.org_tag, acc.email, emails)
+        else:
+            show_tag = self.app.tag_shown(acc)
         return fitted_card_text(
             acc, width, width, threshold=self._threshold,
-            palette=palette,
-            show_tag=self._codex or self.app.tag_shown(acc),
+            palette=palette, show_tag=show_tag,
         )
+
+
+class ServiceHeading(ListItem):
+    """Names the service of the cards below it. Disabled, so the cursor skips it."""
+
+    def __init__(self, title: str, *, classes: str | None = None) -> None:
+        super().__init__(Static(title), classes=classes, disabled=True)
 
 
 class AccountItem(ListItem):

@@ -1056,7 +1056,9 @@ class TestDashboard:
         from textual.widgets import ListView
 
         from claude_swap.codex.store import Store
-        from claude_swap.tui.widgets import AccountCard, AccountItem, AccountsPanel, CodexItem
+        from claude_swap.tui.widgets import (
+            AccountCard, AccountItem, AccountsPanel, CodexItem, ServiceHeading,
+        )
         from claude_swap.usage_bars import BAR_FILLED
 
         monkeypatch.setattr("claude_swap.codex.views.fetch_usage", lambda _: {
@@ -1077,7 +1079,7 @@ class TestDashboard:
 
         monkeypatch.setattr(Store, "switch", switch)
         monkeypatch.setattr("claude_swap.codex.daemon.running", lambda: False)
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        fake = FakeSwitcher([make_account(1), make_account(2, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
@@ -1088,12 +1090,17 @@ class TestDashboard:
                 await pilot.press("w")
             await pilot.press("s")
             await pilot.pause()
-            items = app.screen.query_one("#accounts", ListView).children
-            assert [type(item) for item in items] == [AccountItem, CodexItem]
-            card = items[1].query_one(AccountCard).render().plain
-            assert "[Codex]" in card and BAR_FILLED in card
-            assert "32%" in card and "65%" in card
-            await pilot.press("down", "enter")
+            listview = app.screen.query_one("#accounts", ListView)
+            items = listview.children
+            assert [type(item) for item in items] == [
+                ServiceHeading, AccountItem, AccountItem, ServiceHeading, CodexItem,
+            ]
+            card = items[4].query_one(AccountCard).render().plain
+            assert BAR_FILLED in card and "32%" in card and "65%" in card
+            assert listview.index == 2  # the active account, counting the heading
+            await pilot.press("up", "up")
+            assert listview.index == 1
+            await pilot.press("down", "down", "enter")
             await settle(pilot)
             assert selected == [("1", account.uid)]
             assert not fake.calls
@@ -1427,6 +1434,37 @@ class TestWatchScreen:
             await pilot.press("enter")  # inert while just watching
             await settle(pilot)
             assert not any(call[0] == "switch_to" for call in fake_calls(app))
+
+    async def test_click_and_arrows_highlight_nothing_while_watching(self, tmp_path):
+        from textual.widgets import ListView
+
+        app = make_app(self._fake(tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await pilot.pause()
+            listview = app.screen.query_one("#accounts", ListView)
+            await pilot.click(listview.children[1])
+            await pilot.pause()
+            assert listview.index is None
+            await pilot.press("down")
+            await pilot.pause()
+            assert listview.index is None
+
+    async def test_switch_needs_another_account(self, tmp_path):
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await pilot.pause()
+            assert "s" not in app.screen.active_bindings
+            await pilot.press("s")
+            assert not app.screen._selecting
+            fake._accounts.append(make_account(2))
+            app.request_refresh()
+            await settle(pilot)
+            assert "s" in app.screen.active_bindings
 
     async def test_s_arms_selection_switch_stays_watching(self, tmp_path):
         fake = self._fake(tmp_path)

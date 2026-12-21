@@ -23,11 +23,18 @@ from typing import TYPE_CHECKING, Callable
 
 from textual.app import ComposeResult
 from textual.binding import Binding
+from textual.reactive import reactive
 from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
 from claude_swap.models import AccountsSnapshot
-from claude_swap.tui.widgets import AccountItem, AccountsPanel, CodexItem, MenuItem
+from claude_swap.tui.widgets import (
+    AccountItem,
+    AccountsPanel,
+    CodexItem,
+    MenuItem,
+    ServiceHeading,
+)
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
@@ -256,7 +263,14 @@ class AccountListScreen(Screen):
         if message:
             note.update(f"Codex: {message}")
         listview = self.query_one("#accounts", ListView)
-        numbers = [acc.number for acc in snap.accounts] + ["codex:" + row["uid"] for row in rows]
+        entries = [(acc.number, partial(AccountItem, acc)) for acc in snap.accounts]
+        if rows:
+            # A heading is a list row too: its "" keeps _numbers in step with the list.
+            if entries:
+                entries.insert(0, ("", partial(ServiceHeading, "Claude Code")))
+            entries.append(("", partial(ServiceHeading, "Codex", classes="codex")))
+            entries += [("codex:" + row["uid"], partial(CodexItem, row)) for row in rows]
+        numbers = [key for key, _ in entries]
         if numbers != self._numbers:
             first_build = not self._numbers
             previous = listview.index
@@ -264,8 +278,7 @@ class AccountListScreen(Screen):
                 key = self._numbers[previous]
                 previous = numbers.index(key) if key in numbers else None
             await listview.clear()
-            items = [AccountItem(acc) for acc in snap.accounts]
-            await listview.extend([*items, *(CodexItem(row) for row in rows)])
+            await listview.extend(make() for _, make in entries)
             self._numbers = numbers
             listview.index = (
                 self._index_after_build(snap, first_build, previous)
@@ -283,19 +296,21 @@ class AccountListScreen(Screen):
         self, snap: AccountsSnapshot, first_build: bool, previous: int | None
     ) -> int | None:
         """Where the cursor lands after the list is (re)built."""
-        if first_build:
+        if first_build or previous is None:
             return self._active_index(snap)
-        return min(previous or 0, len(self._numbers) - 1)
+        return previous
 
-    def _active_index(self, snap: AccountsSnapshot) -> int:
-        return next(
-            (
-                i
-                for i, acc in enumerate(snap.accounts)
-                if acc.number == snap.active_number
-            ),
-            0,
-        )
+    def _active_index(self, snap: AccountsSnapshot | None) -> int:
+        """The active Claude account's row, or else the first account's."""
+        if snap and snap.active_number in self._numbers:
+            return self._numbers.index(snap.active_number)
+        return next(i for i, key in enumerate(self._numbers) if key)
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        """Scroll a service's heading into view along with its first card."""
+        index = event.list_view.index
+        if index and isinstance(event.list_view.children[index - 1], ServiceHeading):
+            event.list_view.children[index - 1].scroll_visible(animate=False)
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
@@ -376,9 +391,12 @@ class WatchScreen(AccountListScreen):
         Binding("enter", "select_highlighted", "Confirm", priority=True),
         Binding("f", "app.refresh_full", "Refresh", show=False),
         Binding("escape,q", "back", "Back"),
-        Binding("down,j", "nav_down", show=False),
-        Binding("up,k", "nav_up", show=False),
+        # priority: the focused ListView would move its cursor instead of scrolling.
+        Binding("down,j", "nav_down", show=False, priority=True),
+        Binding("up,k", "nav_up", show=False, priority=True),
     ]
+
+    can_switch = reactive(False, bindings=True)
 
     def __init__(self) -> None:
         super().__init__()
@@ -402,7 +420,17 @@ class WatchScreen(AccountListScreen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action == "select_highlighted" and not self._selecting:
             return False  # hidden and inert until selection is armed
+        if action == "toggle_select":
+            return self._selecting or self.can_switch
         return True
+
+    async def _render_accounts(self) -> None:
+        await super()._render_accounts()
+        snap, view = self.app.snapshot, self.app.codex_view
+        self.can_switch = any(
+            acc.switchable and not acc.is_active
+            for acc in (snap.accounts if snap else ())
+        ) or any(not row["active"] for row in (view or {}).get("accounts", []))
 
     def _index_after_build(
         self, snap: AccountsSnapshot, first_build: bool, previous: int | None
@@ -418,7 +446,7 @@ class WatchScreen(AccountListScreen):
         if on:
             snap = self.app.snapshot
             if self._numbers:
-                listview.index = self._active_index(snap) if snap else 0
+                listview.index = self._active_index(snap)
             listview.focus()
             title.update(self._SELECT_TITLE)
         else:
@@ -432,7 +460,8 @@ class WatchScreen(AccountListScreen):
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if not self._selecting:
-            return  # e.g. a stray click while just watching
+            event.list_view.index = None  # a click while just watching
+            return
         item = event.item
         if isinstance(item, CodexItem):
             self.app.do_switch_codex(item.number, item.uid)
