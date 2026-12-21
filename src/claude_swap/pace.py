@@ -80,11 +80,14 @@ def compute_pace(
     is correct however many cycles old ``resets_at`` is, including a
     not-yet-rolled-forward stale value.
 
-    Returns None when: the window is missing/unparseable, ``pct``/``resets_at``
+    Returns None when: the window is missing/unparseable, it states another
+    length in ``seconds`` (a Codex limit need not be weekly), ``pct``/``resets_at``
     aren't usable, or elapsed time since the window's start is inside
     ``suppress_after_reset_s``.
     """
     if not isinstance(window, dict) or fetched_at is None:
+        return None
+    if window.get("seconds", period_s) != period_s:
         return None
     pct = window.get("pct")
     if not isinstance(pct, (int, float)):

@@ -3,6 +3,7 @@
 Codex's ChatGPT backend uses /wham/usage. Send only a workspace's access
 bearer to that fixed HTTPS origin, never a refresh token or API key. This is
 an internal endpoint; an unknown response is not a zero-usage reading.
+Field names are those of openai/codex rust-v0.179.0 (codex-backend-openapi-models).
 
 Readings and failed checks are kept in .cswap/usage.json by the store Claude
 accounts use, so a failure leaves the last numbers in place and holds off the
@@ -66,6 +67,18 @@ def _windows(limits: dict) -> list[dict]:
     return windows
 
 
+def _scoped(extra: object) -> list[dict]:
+    """The windows of ``additional_rate_limits``, each with its limit's name.
+    One that can't be read is left out; the main limits still count."""
+    windows = []
+    for limit in extra if isinstance(extra, list) else ():
+        with suppress(ValueError, TypeError, KeyError, AttributeError):
+            name = limit["limit_name"]
+            if name.isprintable() and 0 < len(name) <= 40:
+                windows += [{"name": name, **w} for w in _windows(limit["rate_limit"] or {})]
+    return windows
+
+
 def fetch_usage(login: Login) -> dict:
     """One check: a ``state``, with the reading or, if the request failed, its ``error``."""
     if not login.access:
@@ -82,9 +95,12 @@ def fetch_usage(login: Login) -> dict:
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=4) as response:
             payload = json.loads(response.read(512 * 1024))
         windows = _windows(payload["rate_limit"] or {})
-        if not windows:
+        scoped = _scoped(payload.get("additional_rate_limits"))
+        if not windows and not scoped:
             return {"state": "unavailable"}  # answered: no limits to show
         reading = {"state": "ok", "windows": windows}
+        if scoped:
+            reading["scoped"] = scoped
         plan = payload.get("plan_type")
         if isinstance(plan, str) and plan.isprintable() and len(plan) <= 40:
             reading["plan"] = plan
@@ -145,7 +161,7 @@ def _show(row: dict, state: str, entry: UsageEntry) -> None:
     row["entry"] = entry
     row["usage"] = {"state": state}
     if state == "ok":
-        row["usage"]["windows"] = entry.last_good["windows"]
+        row["usage"] |= {k: v for k, v in entry.last_good.items() if k in ("windows", "scoped")}
 
 
 def _ask(pending: list[tuple[dict, Login]], cache: UsageStore, identities: dict) -> None:
@@ -242,23 +258,30 @@ def _duration(seconds: int) -> str:
             return f"{seconds // size}{unit}"
 
 
+def _window(window: dict) -> dict:
+    item = {"pct": window["usedPercent"]}
+    if window.get("resetAt") is not None:
+        with suppress(OSError, ValueError, OverflowError):
+            item["resets_at"] = datetime.fromtimestamp(window["resetAt"], UTC).isoformat()
+    return item
+
+
 def _measurement(reading: dict) -> dict:
     """Adapt the provider's durations, not the primary/secondary positions."""
     measurement = {}
     for window in reading["windows"]:
         seconds = window["seconds"]
-        item = {"pct": window["usedPercent"]}
-        if window.get("resetAt") is not None:
-            try:
-                item["resets_at"] = datetime.fromtimestamp(window["resetAt"], UTC).isoformat()
-            except (OSError, ValueError, OverflowError):
-                pass
+        item = _window(window)
         key = {18000: "five_hour", 604800: "seven_day"}.get(seconds)
         if key and key not in measurement:
             measurement[key] = item
         else:
             item["name"] = _duration(seconds)
             measurement.setdefault("other_windows", []).append(item)
+    for window in reading.get("scoped", ()):
+        seconds = window["seconds"]
+        measurement.setdefault("scoped", []).append(
+            {**_window(window), "name": f"{window['name']} {_duration(seconds)}", "seconds": seconds})
     return measurement
 
 

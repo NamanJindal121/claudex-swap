@@ -276,7 +276,7 @@ def test_expired_and_api_credentials_are_not_sent(store, monkeypatch):
 def server(monkeypatch):
     """Grants each refresh token once and answers usage for any login it issued."""
     seen = types.SimpleNamespace(grants=[], error=None, during=lambda: None,
-                                 checks=[], usage_error=None, usage_during=lambda: None)
+                                 checks=[], usage_error=None, usage_during=lambda: None, usage_extra={})
 
     def grant(request, timeout):
         assert request.full_url == "https://auth.openai.com/oauth/token"
@@ -298,7 +298,8 @@ def server(monkeypatch):
         if seen.usage_error:
             raise seen.usage_error
         return io.BytesIO(json.dumps({"plan_type": "plus", "rate_limit": {
-            "primary_window": {"used_percent": 5, "limit_window_seconds": 18000}}}).encode())
+            "primary_window": {"used_percent": 5, "limit_window_seconds": 18000}},
+            **seen.usage_extra}).encode())
 
     monkeypatch.setattr(refresh, "open_no_redirect", grant)
     monkeypatch.setattr(views.urllib.request, "build_opener", lambda *_: Mock(open=usage))
@@ -401,6 +402,33 @@ def test_failed_check_keeps_the_last_reading_and_waits(store, server, monkeypatc
     later(monkeypatch, 121)
     assert states() == ["ok"] and len(server.checks) == 3
     assert "last read" not in views.text(views.snapshot(internal=True))
+
+
+def test_extra_limits_are_shown_like_per_model_limits(store, server, monkeypatch):
+    from claude_swap.tui.widgets import account_card_text, mini_account_text
+
+    (store.home / "auth.json").write_bytes(chat())
+    store.add()
+    reset = int(time.time()) + 6 * 86400
+    server.usage_extra = {"additional_rate_limits": [
+        {"limit_name": "codex_other", "metered_feature": "codex_other", "rate_limit": {
+            "primary_window": {"used_percent": 100, "limit_window_seconds": 1800, "reset_at": reset},
+            "secondary_window": {"used_percent": 88, "limit_window_seconds": 2592000, "reset_at": reset}}},
+        {"limit_name": "no windows", "metered_feature": "x", "rate_limit": None},
+        {"limit_name": "unreadable", "metered_feature": "y", "rate_limit": {"primary_window": 3}},
+    ]}
+    usage = views.snapshot()["accounts"][0]["usage"]
+    assert usage["windows"] == [{"usedPercent": 5, "seconds": 18000, "resetAt": None}]
+    assert usage["scoped"] == [
+        {"name": "codex_other", "usedPercent": 100, "seconds": 1800, "resetAt": reset},
+        {"name": "codex_other", "usedPercent": 88, "seconds": 2592000, "resetAt": reset}]
+    view = views.snapshot(internal=True)
+    acc = views.card(view["accounts"][0])
+    for rendered in (views.text(view), views.text(view, status=True), account_card_text(acc, 110).plain):
+        assert rendered.index("5h") < rendered.index("codex_other 30m") < rendered.index("codex_other 30d")
+        assert "(!)" in rendered and "88%" in rendered and "pace" not in rendered
+        assert "no windows" not in rendered and "unreadable" not in rendered
+    assert "codex_other 30m (!)" in mini_account_text(acc, time.time()).plain
 
 
 def test_dead_login_is_not_hidden_by_old_numbers(store, pair, server):
