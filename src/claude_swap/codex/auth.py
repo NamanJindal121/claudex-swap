@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import re
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +70,14 @@ class Login:
             raw = path.read_bytes()
         except FileNotFoundError:
             return None
+        return cls.parse(raw)
+
+    @property
+    def expired(self) -> bool:
+        return self.expires is not None and self.expires <= time.time()
+
+    @classmethod
+    def parse(cls, raw: bytes) -> Login:
         try:
             doc = json.loads(raw)
             if not isinstance(doc, dict) or doc.get("other_sessions"):

@@ -24,6 +24,7 @@ from claude_swap.usage_store import UsageEntry
 
 from . import daemon
 from .auth import Login, check_storage
+from .refresh import DeadLogin
 from .store import Account, Store
 
 
@@ -35,7 +36,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def fetch_usage(login: Login) -> dict:
     if not login.access:
         return {"state": "API key"}
-    if login.expires is not None and login.expires <= time.time():
+    if login.expired:
         return {"state": "login expired"}
     try:
         request = urllib.request.Request(
@@ -75,6 +76,19 @@ def fetch_usage(login: Login) -> dict:
     except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
     return {"state": "unavailable"}
+
+
+def _usage(login: Login) -> dict:
+    reading = fetch_usage(login)
+    if reading["state"] != "login expired":
+        return reading
+    try:
+        renewed = Store().renew(login)
+    except DeadLogin:
+        return {"state": "sign in again"}
+    except (ClaudeSwitchError, OSError):
+        renewed = None  # in use or locked; its owner renews it
+    return fetch_usage(renewed) if renewed else reading
 
 
 def account_info(account: Account) -> dict:
@@ -134,7 +148,7 @@ def snapshot(*, status: bool = False, cache: dict | None = None, full: bool = Fa
         result["warning"] = daemon.NOTE
     if pending:
         with ThreadPoolExecutor(max_workers=4) as workers:
-            readings = workers.map(fetch_usage, (login for _, login in pending))
+            readings = workers.map(_usage, (login for _, login in pending))
             for (row, login), usage in zip(pending, readings):
                 row["usage"] = usage
                 fetched_at = time.time()

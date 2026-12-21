@@ -8,11 +8,13 @@ both ownership changes. The journal contains only IDs, not another token.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -21,7 +23,7 @@ from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, is_link
 from claude_swap.locking import FileLock
 from claude_swap.process_detection import is_pid_alive
 
-from . import CodexError, codex_home
+from . import CodexError, codex_home, refresh
 from .auth import Login, check_storage, read_config
 
 
@@ -54,16 +56,16 @@ def _read_json(path: Path):
         raise CodexError("Cannot read Codex account metadata.") from None
 
 
-def _lock(path: Path) -> FileLock:
+def _lock(path: Path, timeout: float = 1) -> FileLock:
     if is_link(path):
         raise CodexError("Refusing a linked Codex lock file.")
-    return FileLock(path, timeout=1)
+    return FileLock(path, timeout=timeout)
 
 
 @contextmanager
-def _auth_locks(home: Path):
+def _auth_locks(home: Path, timeout: float = 1):
     # Codex 0.177 creates both files. Don't wait on a network refresh.
-    with _lock(home / "auth.json.lock"), _lock(home / "auth.lock"):
+    with _lock(home / "auth.json.lock", timeout), _lock(home / "auth.lock", timeout):
         yield
 
 
@@ -384,6 +386,63 @@ class Store:
             self._save()
             return account
 
+    def renew(self, seen: Login) -> Login | None:
+        """Renew a login its owner isn't renewing. None means try again later.
+
+        The refresh token is spent by the request, so its write locks stay held
+        until the successor is saved. The index lock doesn't: other accounts
+        must not wait for the network.
+        """
+        with ExitStack() as held:
+            with self.locked():
+                check_storage(self.home)
+                live = Login.read(self.home)
+                active = live is not None and live.uid == seen.uid
+                profile = self.profile(seen.uid)
+                _private_dir(profile)
+                if not active:
+                    self._idle(profile)
+                home = self.home if active else profile
+                # Someone else is on it: don't make the index wait for them.
+                held.enter_context(_auth_locks(home, timeout=0))
+            login = Login.read(home)
+            if not login or login.uid != seen.uid:
+                return None
+            if login.raw != seen.raw and not login.expired:
+                return login  # renewed meanwhile
+            # A working Codex renews the live login shortly before it expires.
+            if (active and not login.expired) or not refresh.can_renew(login.raw):
+                return None
+            attempt = profile / "renewal.json"
+
+            def note(raw: bytes, **outcome) -> None:
+                digest = hashlib.sha256(raw).hexdigest()
+                atomic_write_text(attempt, json.dumps({"login": digest, **outcome}),
+                                  follow_symlinks=False)
+
+            last = _read_json(attempt) if attempt.exists() else None
+            if isinstance(last, dict) and last.get("login") == hashlib.sha256(login.raw).hexdigest():
+                if last.get("dead"):
+                    raise refresh.DeadLogin
+                if time.time() < last.get("retryAt", 0):
+                    return None
+            # Written first: if this fails, so would saving the new login.
+            note(login.raw, retryAt=time.time() + 60)
+            try:
+                raw = refresh.renew(login.raw)
+            except refresh.DeadLogin:
+                note(login.raw, dead=True)
+                raise
+            if raw is None:
+                return None
+            renewed = Login.parse(raw)
+            if renewed.uid != login.uid:
+                raise CodexError("Codex renewed a different login. Sign in again.")
+            atomic_write_bytes(home / "auth.json", raw, follow_symlinks=False)
+            # If the new login is refused too, renewing it on every check won't help.
+            note(raw, retryAt=time.time() + 3600)
+            return renewed
+
     def run(self, target: str, args: list[str]) -> int:
         # Never interpret arbitrary subcommands or config overrides in a
         # home that contains the only copy of a saved login.
@@ -402,7 +461,8 @@ class Store:
             live = Login.read(self.home)
             if live and live.uid == account.uid:
                 raise CodexError("Use plain 'codex' for the live login or switch away first.")
-            login = Login.read(profile)
+            with _auth_locks(profile):  # a renewal in flight is about to replace this login
+                login = Login.read(profile)
             if not login or login.uid != account.uid:
                 raise CodexError("Missing or mismatched login. Sign in again.")
             _seed_config(self.home, profile)

@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+import types
 import urllib.error
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 from claude_swap import cli
-from claude_swap.codex import CodexError, views
+from claude_swap.codex import CodexError, refresh, views
 from claude_swap.codex.auth import Login
 from claude_swap.codex.store import Store
 from claude_swap.exceptions import ClaudeSwitchError, LockError
@@ -267,8 +268,108 @@ def test_expired_and_api_credentials_are_not_sent(store, monkeypatch):
     signin(monkeypatch, store, api(), "api")
     signin(monkeypatch, store, chat(expires=0), "old")
     monkeypatch.setattr(views.urllib.request, "build_opener", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(refresh, "open_no_redirect", Mock(side_effect=OSError))
     result = views.snapshot()
     assert [r["usage"]["state"] for r in result["accounts"]] == ["API key", "login expired"]
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """Grants each refresh token once and answers usage for any login it issued."""
+    seen = types.SimpleNamespace(grants=[], error=None, during=lambda: None)
+
+    def grant(request, timeout):
+        assert request.full_url == "https://auth.openai.com/oauth/token"
+        body = json.loads(request.data)
+        assert body["grant_type"] == "refresh_token" and body["client_id"]
+        seen.grants.append(body["refresh_token"])
+        seen.during()
+        if seen.error:
+            status, reply = seen.error
+            raise urllib.error.HTTPError("", status, "", {}, io.BytesIO(json.dumps(reply).encode()))
+        return io.BytesIO(json.dumps({
+            "access_token": jwt(exp=int(time.time()) + 900),
+            "refresh_token": body["refresh_token"] + "-next",
+        }).encode())
+
+    def usage(request, timeout):
+        return io.BytesIO(json.dumps({"rate_limit": {
+            "primary_window": {"used_percent": 5, "limit_window_seconds": 18000}}}).encode())
+
+    monkeypatch.setattr(refresh, "open_no_redirect", grant)
+    monkeypatch.setattr(views.urllib.request, "build_opener", lambda *_: Mock(open=usage))
+    return seen
+
+
+def states():
+    return [row["usage"]["state"] for row in views.snapshot()["accounts"]]
+
+
+def test_expired_logins_are_renewed_once_and_saved(store, pair, server):
+    live, idle = store.home / "auth.json", store.profile(pair[1].uid) / "auth.json"
+    live.write_bytes(chat("one", refresh="live", expires=0))
+    idle.write_bytes(chat("two", refresh="idle", expires=0))
+    assert states() == ["ok", "ok"]
+    assert states() == ["ok", "ok"]
+    assert sorted(server.grants) == ["idle", "live"]
+    for path, token in ((live, "live-next"), (idle, "idle-next")):
+        doc = json.loads(path.read_bytes())
+        assert doc["tokens"]["refresh_token"] == token
+        assert doc["future_field"] == [1, 2] and doc["last_refresh"] > "2026-11-05T00:00:00Z"
+        if os.name != "nt":
+            assert path.stat().st_mode & 0o777 == 0o600
+    assert store.switch("office").uid == pair[1].uid
+
+
+def test_renewal_blocks_a_switch_but_not_other_accounts(store, pair, server):
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+
+    def during():
+        with Store().locked():
+            pass
+        for action in (lambda: Store().switch("office"), lambda: Store().run("office", [])):
+            with pytest.raises(LockError):
+                action()
+
+    server.during = during
+    assert states() == ["ok", "ok"]
+
+
+@pytest.mark.parametrize("error, state, tries", [
+    ((400, {"error": "invalid_grant"}), "sign in again", 1),
+    ((401, {"error": {"code": "refresh_token_reused"}}), "sign in again", 1),
+    ((503, {}), "login expired", 2),
+])
+def test_failed_renewal_keeps_the_login(store, pair, server, monkeypatch, error, state, tries):
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+    before = idle.read_bytes()
+    server.error = error
+    assert states() == states() == ["ok", state]
+    assert len(server.grants) == 1  # no immediate retry
+    later = time.time() + 120
+    monkeypatch.setattr("claude_swap.codex.store.time.time", lambda: later)
+    assert states()[1] == state
+    assert len(server.grants) == tries and idle.read_bytes() == before
+    idle.write_bytes(chat("two", refresh="signed-in-again", expires=0))
+    server.error = None
+    assert states() == ["ok", "ok"]
+
+
+@pytest.mark.parametrize("case", ["running", "other issuer", "override"])
+def test_logins_left_to_codex(store, pair, server, monkeypatch, case):
+    profile = store.profile(pair[1].uid)
+    doc = json.loads(chat("two", expires=0))
+    if case == "running":
+        (profile / "run.pid").write_text(str(os.getpid()))
+    elif case == "other issuer":
+        doc["tokens"]["oauth_provenance"] = {"issuer": "https://login.example.test", "client_id": "x"}
+    else:
+        monkeypatch.setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://login.example.test")
+    (profile / "auth.json").write_text(json.dumps(doc))
+    assert states() == ["ok", "login expired"]
+    assert not server.grants
 
 
 def test_claudex_swap_does_not_offer_or_install_upstream_updates(monkeypatch, capsys):
