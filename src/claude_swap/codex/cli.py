@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import subprocess
 import sys
 
 from claude_swap.exceptions import ClaudeSwitchError
