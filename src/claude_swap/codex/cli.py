@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.printer import accent, bolded, dimmed, muted
+from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted
 
 from . import CodexError, daemon
 from .store import Store
@@ -91,6 +91,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     return parser
 
 
+@codex_accent()
 def main(argv: list[str], prog: str) -> None:
     parser = _parser(prog)
     args = parser.parse_args(argv)

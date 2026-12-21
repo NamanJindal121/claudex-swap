@@ -16,7 +16,7 @@ dimming.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar
 
 from rich.text import Text
@@ -39,7 +39,7 @@ SEV_OK = "#87af87"  # calm green: plenty of headroom
 SEV_WARN = "#d7af5f"  # amber: climbing (>= 70%)
 SEV_CRIT = "#d75f5f"  # soft red: near the limit (>= 90%)
 TRACK = "#3a3a3a"  # unfilled bar track
-INFO = "#87afd7"  # cool blue: Team/Enterprise plans, Desktop instances
+INFO = "#87afd7"  # cool blue: Codex, Team/Enterprise plans, Desktop instances
 VIOLET = "#af87d7"  # IDE instances
 
 # Light companion palette (same intent, tuned for a warm near-white base).
@@ -89,9 +89,9 @@ class Palette:
     sev_warn: str
     sev_crit: str
     track: str
+    info: str = INFO
     # Only the CLI bar layout (``list_view``) paints these.
     background: str = BACKGROUND
-    info: str = INFO
     violet: str = VIOLET
 
     DARK: ClassVar[Palette]
@@ -107,6 +107,10 @@ class Palette:
             return self.sev_warn
         return self.sev_ok
 
+    def for_codex(self) -> Palette:
+        """This palette with Codex's accent, so the two services read apart."""
+        return replace(self, accent=self.info)
+
     @classmethod
     def from_theme(cls, theme: Theme) -> Palette:
         return cls(
@@ -117,6 +121,7 @@ class Palette:
             sev_warn=theme.warning,
             sev_crit=theme.error,
             track=theme.variables.get("track", TRACK),
+            info=theme.variables.get("info", INFO),
         )
 
 

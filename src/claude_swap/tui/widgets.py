@@ -442,7 +442,11 @@ class AccountsPanel(Static):
         view = self.app.codex_view
         if not self._show_minis or not view:
             return claude
-        result = Text.assemble(("Claude Code\n", "bold"), claude, ("\n\nCodex", "bold"))
+        palette = Palette.from_theme(self.app.current_theme)
+        result = Text.assemble(
+            ("Claude Code\n", f"bold {palette.accent}"), claude,
+            ("\n\nCodex", f"bold {palette.for_codex().accent}"),
+        )
         if view.get("error"):
             result.append("\n" + view["error"], style="dim")
         if view.get("warning"):
@@ -473,6 +477,8 @@ class AccountsPanel(Static):
     def _account_panel(self, accounts: tuple[AccountSnapshot, ...], *, codex: bool = False) -> Text:
         app: "CswapApp" = self.app  # type: ignore[assignment]
         palette = Palette.from_theme(app.current_theme)
+        if codex:
+            palette = palette.for_codex()
         emails = [acc.email for acc in accounts]
 
         def show_tag(acc: AccountSnapshot) -> bool:
@@ -542,7 +548,9 @@ class AccountCard(Static):
     def render(self) -> Text:
         width = self.size.width or 80
         acc = self._acc
+        palette = Palette.from_theme(self.app.current_theme)
         if self._codex:
+            palette = palette.for_codex()
             # A provider badge stays visible even when the section has scrolled offscreen.
             from dataclasses import replace
 
@@ -553,7 +561,7 @@ class AccountCard(Static):
             acc = replace(acc, org_name=tag)
         return fitted_card_text(
             acc, width, width, threshold=self._threshold,
-            palette=Palette.from_theme(self.app.current_theme),
+            palette=palette,
             show_tag=self._codex or self.app.tag_shown(acc),
         )
 
