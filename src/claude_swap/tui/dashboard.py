@@ -45,6 +45,18 @@ MenuEntries = list[tuple[str, str]]  # (label, action_id)
 
 _BACK = ("← back", "back")
 
+# The entries and titles that only act on Claude accounts, as worded while
+# Codex accounts are listed too.
+_CLAUDE_NAMES = {
+    "Auto-switch view": "Claude auto-switch view",
+    "Add account…": "Add Claude account…",
+    "Disable / enable account…": "Disable / enable Claude account…",
+    "Remove account…": "Remove Claude account…",
+    "add account": "add Claude account",
+    "disable / enable": "disable / enable Claude account",
+    "remove account": "remove Claude account",
+}
+
 
 class DashboardScreen(Screen):
     BINDINGS = [
@@ -75,17 +87,22 @@ class DashboardScreen(Screen):
     async def on_mount(self) -> None:
         self.query_one("#menu", ListView).focus()
         await self._push_menu("menu", self._root_entries())
-        self.watch(self.app, "switch_targets", self._on_switch_targets)
+        self.watch(self.app, "switch_targets", self._update_menu)
+        self.watch(self.app, "codex_view", self._update_menu)
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # Allowed while the accounts load, so nothing flickers for most people.
         return action != "open_switch" or self.app.switch_targets != frozenset()
 
-    def _on_switch_targets(self, targets: frozenset[str] | None) -> None:
+    def _update_menu(self) -> None:
+        """Fit the wording and the Switch entry to the accounts loaded so far."""
+        names = _CLAUDE_NAMES if self.app.codex_listed else {}
+        crumb = " › ".join(names.get(title, title) for title, _ in self._menu_stack)
+        self.query_one("#menu-title", Static).update(crumb)
         menu = self.query_one("#menu", ListView)
         for item in menu.query(MenuItem):
-            if item.action_id == "switch":
-                item.block("no other account" if targets == frozenset() else None)
+            blocked = item.action_id == "switch" and self.app.switch_targets == frozenset()
+            item.show(names.get(item.label, item.label), "no other account" if blocked else None)
         if menu.highlighted_child is None or menu.highlighted_child.disabled:
             menu.action_cursor_down()
 
@@ -161,9 +178,7 @@ class DashboardScreen(Screen):
             await self._render_menu()
 
     async def _render_menu(self) -> None:
-        title, entries = self._menu_stack[-1]
-        crumb = " › ".join(t for t, _ in self._menu_stack)
-        self.query_one("#menu-title", Static).update(crumb)
+        _title, entries = self._menu_stack[-1]
         menu = self.query_one("#menu", ListView)
         await menu.clear()
         await menu.extend(
@@ -171,7 +186,7 @@ class DashboardScreen(Screen):
             for label, action_id in entries
         )
         menu.index = 0
-        self._on_switch_targets(self.app.switch_targets)
+        self._update_menu()
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item

@@ -81,7 +81,7 @@ class AddTokenModal(ModalScreen["TokenForm | None"]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-box"):
-            yield Label("Add account from token", classes="modal-title")
+            yield Label(self.app.name_claude("Add account from token"), classes="modal-title")
             yield Static(
                 "OAuth setup-token (sk-ant-oat…) or Console API key "
                 "(sk-ant-api…, sk-ant-usr…); the type is auto-detected.",

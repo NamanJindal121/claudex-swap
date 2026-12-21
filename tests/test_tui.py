@@ -1354,6 +1354,37 @@ class TestDashboard:
         assert "Its Claude Desktop folder (3 MB) is deleted too." in asked[0]
         assert "Claude Desktop" not in asked[1]
 
+    @pytest.mark.parametrize("codex", [False, True])
+    async def test_claude_only_menus_say_so_next_to_codex(self, tmp_path, codex):
+        from textual.widgets import Label, ListView, Static
+
+        if codex:
+            codex_logins()
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path)
+        app = make_app(fake)
+        name = "Claude account" if codex else "account"
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            menu = app.screen.query_one("#menu", ListView)
+            labels = [str(item.query_one(Static).render()) for item in menu.children]
+            assert "Switch account…" in labels and f"Remove {name}…" in labels
+            await menu_select(pilot, "remove-menu")
+            title = app.screen.query_one("#menu-title", Static).render()
+            assert str(title) == f"menu › remove {name}"
+            await menu_select(pilot, "remove:2")
+            assert str(app.screen.query_one(".modal-title", Label).render()) == f"Remove {name}"
+            body = str(app.screen.query_one(".modal-body", Static).render())
+            assert body.startswith(f"Remove {name} 2 (user2@example.com)?")
+            await pilot.press("escape")
+            for number in "12":
+                app.do_switch(number)
+                await settle(pilot)
+            service = "Claude · " if codex else ""
+            assert [message for message, _ in toasts(app)] == [
+                f"Already using {service}user1@example.com",
+                f"Switched to {service}user2@example.com",
+            ]
+
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path

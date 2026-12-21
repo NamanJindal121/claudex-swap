@@ -611,7 +611,7 @@ class MenuItem(ListItem):
         self.label = label
         self.action_id = action_id
 
-    def block(self, reason: str | None) -> None:
-        """Grey the row out with a reason; the cursor skips it. None restores it."""
-        self.disabled = reason is not None
-        self.query_one(Static).update(f"{self.label}  {reason}" if reason else self.label)
+    def show(self, text: str, blocked: str | None = None) -> None:
+        """Show ``text``; with a ``blocked`` reason, greyed out and skipped by the cursor."""
+        self.disabled = blocked is not None
+        self.query_one(Static).update(f"{text}  {blocked}" if blocked else text)
