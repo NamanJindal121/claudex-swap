@@ -80,6 +80,7 @@ Screen {
 
 MenuItem Static { color: $foreground; }
 MenuItem Static.menu-item-muted { color: $secondary; }
+MenuItem:disabled Static { color: $secondary; }
 
 /* -- switch / watch screens --------------------------------------------------- */
 

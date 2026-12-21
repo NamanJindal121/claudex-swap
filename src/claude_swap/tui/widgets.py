@@ -575,10 +575,12 @@ class AccountItem(ListItem):
         super().__init__(AccountCard(acc))
         self.number = acc.number
         self.email = acc.email
+        self.active = acc.is_active
 
     def set_account(self, acc: AccountSnapshot) -> None:
         self.number = acc.number
         self.email = acc.email
+        self.active = acc.is_active
         self.query_one(AccountCard).set_account(acc)
 
 
@@ -588,11 +590,13 @@ class CodexItem(ListItem):
     def __init__(self, row: dict) -> None:
         self.number = row["number"]
         self.uid = row["uid"]
+        self.active = row["active"]
         super().__init__(AccountCard(codex_views.card(row), codex=True))
 
     def set_row(self, row: dict) -> None:
         self.number = row["number"]
         self.uid = row["uid"]
+        self.active = row["active"]
         self.query_one(AccountCard).set_account(codex_views.card(row))
 
 
@@ -604,4 +608,10 @@ class MenuItem(ListItem):
         if muted:
             item.add_class("menu-item-muted")
         super().__init__(item)
+        self.label = label
         self.action_id = action_id
+
+    def block(self, reason: str | None) -> None:
+        """Grey the row out with a reason; the cursor skips it. None restores it."""
+        self.disabled = reason is not None
+        self.query_one(Static).update(f"{self.label}  {reason}" if reason else self.label)

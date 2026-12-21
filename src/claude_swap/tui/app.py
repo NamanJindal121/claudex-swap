@@ -50,6 +50,9 @@ class CswapApp(App):
 
     codex_view: reactive[dict | None] = reactive(None)
     snapshot: reactive[AccountsSnapshot | None] = reactive(None)
+    # The accounts a switch could move to: slot numbers for Claude,
+    # "codex:<uid>" for Codex. None while still loading with none found yet.
+    switch_targets: reactive[frozenset[str] | None] = reactive(None, bindings=True)
     refresh_status: reactive[str] = reactive("")
     busy: reactive[bool] = reactive(False)
 
@@ -76,6 +79,7 @@ class CswapApp(App):
         self._normal_started_at: float | None = None
         self._refresh_generation = 0
         self._applied_generation = 0
+        self._codex_known = not include_codex
         self._last_refresh_error = ""
         # The auto-switch lines, drawn as ticks on the status strip's bars
         # everywhere: the threshold on the 5h row, the weekly line (when
@@ -146,6 +150,19 @@ class CswapApp(App):
     def _apply_codex(self, view: dict | None) -> None:
         self._codex_refreshing = False
         self.codex_view = view
+        self._codex_known = True
+        self._update_switch_targets()
+
+    @property
+    def codex_listed(self) -> bool:
+        return bool((self.codex_view or {}).get("accounts"))
+
+    def _update_switch_targets(self) -> None:
+        snap, view = self.snapshot, self.codex_view or {}
+        targets = {a.number for a in (snap.accounts if snap else ()) if a.switchable and not a.is_active}
+        targets |= {"codex:" + r["uid"] for r in view.get("accounts", []) if not r["active"]}
+        known = snap is not None and self._codex_known
+        self.switch_targets = frozenset(targets) if targets or known else None
 
     def _start_normal_refresh(self, *, full: bool) -> None:
         if self._normal_refreshing:
@@ -221,6 +238,7 @@ class CswapApp(App):
                 accounts=accounts,
                 taken_at=max(current.taken_at, snap.taken_at),
             )
+        self._update_switch_targets()
         self._update_refresh_status()
 
     def _update_refresh_status(self) -> None:
@@ -302,19 +320,24 @@ class CswapApp(App):
             self.push_screen(OutputModal(f"{label} — failed", result.output))
             return
         payload = result.payload or {}
+        to = payload.get("to") or {}
+        target = to.get("email") or f"account {to.get('number')}"
+        already = None
+        if payload.get("reason") == "already-active":
+            already = f"Already using {target}"
         if "codexRestart" in payload:
             uid = payload["codexRestart"]
             self.push_screen(
                 ConfirmModal(daemon.PROMPT + "\n\nIf you cancel, use `codex --no-daemon`.",
-                             title="Codex login selected on disk", yes_label="Restart"),
+                             title=already or "Codex login selected on disk", yes_label="Restart"),
                 partial(self._restart_codex, uid),
             )
             return
         if "switched" in payload:
             if payload.get("switched"):
-                to = payload.get("to") or {}
-                target = to.get("email") or f"account {to.get('number')}"
                 self.notify(f"Switched to {target}", title="Switch")
+            elif already:
+                self.notify(already, title="No switch", severity="warning")
             else:
                 reason = str(payload.get("reason") or "no switch performed")
                 self.notify(reason, title="No switch", severity="warning")
@@ -336,10 +359,14 @@ class CswapApp(App):
 
     def do_switch_codex(self, number: str, uid: str) -> None:
         def activate():
-            account = Store().switch(number, expected=uid)
-            if daemon.running():
-                return {"codexRestart": uid}
-            return {"switched": True, "to": {"email": f"Codex · {account.label}"}}
+            store = Store()
+            account = store.switch(number, expected=uid)
+            result = {"switched": store.switched, "to": {"email": f"Codex · {account.label}"}}
+            if not store.switched:
+                result["reason"] = "already-active"
+            if (store.switched or daemon.may_be_stale()) and daemon.running():
+                result["codexRestart"] = uid
+            return result
 
         self._start_action(f"Switch to Codex account {number}", activate)
 

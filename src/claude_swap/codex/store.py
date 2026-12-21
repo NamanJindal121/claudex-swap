@@ -99,6 +99,7 @@ class Store:
         self.journal = self.root / "switch.json"
         self._reservation = self.root / "hot-reload.json"
         self.accounts: list[Account] = []
+        self.switched = False  # whether the last switch() changed the live login
 
     def profile(self, uid: str) -> Path:
         if not isinstance(uid, str) or not re.fullmatch("[0-9a-f]{64}", uid):
@@ -317,6 +318,7 @@ class Store:
         return account
 
     def switch(self, target: str | None = None, *, expected: str | None = None) -> Account:
+        self.switched = False
         check_storage(self.home)
         with self.locked(), _auth_locks(self.home):
             live = Login.read(self.home)
@@ -351,6 +353,7 @@ class Store:
                 except BaseException:
                     self._recover_switch(old, account.uid)
                     raise
+                self.switched = True
                 self.journal.unlink()
                 return account
 

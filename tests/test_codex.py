@@ -529,6 +529,26 @@ def test_interactive_restart_is_opt_in(store, pair, monkeypatch, capsys, answer,
         assert "--no-daemon" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_switch_to_the_login_in_use(store, pair, monkeypatch, capsys, stale):
+    from claude_swap.codex import daemon
+
+    monkeypatch.setattr(daemon, "running", lambda: True)
+    monkeypatch.setattr(daemon, "may_be_stale", lambda: stale)
+    monkeypatch.setattr(daemon, "restart", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda message: prompts.append(message) or "n")
+    invoke(monkeypatch, "codex", "switch", "personal")
+    out = capsys.readouterr().out
+    assert "Already on" in out and "Switched to" not in out and "Selected" not in out
+    assert bool(prompts) is stale and ("--no-daemon" in out) is stale
+    invoke(monkeypatch, "codex", "switch", "personal", "--json")
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["daemonRestarted"] is False and ("warning" in payload) is stale
+
+
 def test_unrecognized_switch_option_never_rotates_credentials(store, pair, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         invoke(monkeypatch, "codex", "switch", "office", "--hot-reload")
