@@ -3,6 +3,8 @@
 
 # Cross-Swap
 
+[![CI](https://github.com/NamanJindal121/cross-swap/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NamanJindal121/cross-swap/actions/workflows/ci.yml)
+
 **Claude Code and Codex usage in one terminal.**
 
 Monitor usage limits, track reset times, and switch between multiple accounts without juggling logins. Even with one login per service, you can see both without switching.
@@ -13,7 +15,7 @@ Monitor usage limits, track reset times, and switch between multiple accounts wi
 
 Cross-Swap builds on [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol, adding Codex and combined usage views. **Already using the original?** Both install `cswap` and `claude-swap` and share Claude credentials, settings and locks. Do not force an overwrite or run both at once. [Uninstall just the old tool](#uninstall) first.
 
-**Release candidate:** these install commands require the public `v0.1.0` tag. Use Python 3.12+, Git and [uv](https://docs.astral.sh/uv/):
+Requirements: Python 3.12+, Git and [uv](https://docs.astral.sh/uv/). Install release `v0.1.0`:
 
 ```bash
 uv tool install git+https://github.com/NamanJindal121/cross-swap.git@v0.1.0
@@ -492,7 +494,7 @@ When moving from upstream, substitute `claude-swap` for `cross-swap` in the unin
 ## Requirements
 
 - Python 3.12+ and the official CLI for each service you use. Codex API keys have no subscription usage display.
-- Tested locally on Linux under WSL with Python 3.15. Native Windows and macOS are CI targets, not yet verified for this release.
+- `v0.1.0` passed GitHub Actions on Linux, macOS and Windows; interactive local testing used Linux under WSL.
 
 ## Contributing
 
