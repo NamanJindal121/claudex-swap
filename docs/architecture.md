@@ -12,7 +12,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 
 ## Codex CLI
 
-`codex/store.py` manages Codex slots under `CODEX_HOME/.cswap` independently of the Claude switcher. `codex/auth.py` reads identity and storage settings; `codex/refresh.py` renews an expired login; `codex/views.py` reads usage outside the account lock. The CLI and Textual app compose separate Claude and Codex views in that order. A Codex selection carries the provider and slot identity, never just a shared slot number. See [Codex accounts](codex.md).
+`codex/store.py` manages Codex slots under `CODEX_HOME/.cswap` independently of the Claude switcher. `codex/auth.py` reads identity and storage settings; `codex/refresh.py` renews an expired login; `codex/views.py` reads usage outside the account lock and keeps readings in a `UsageStore` of its own there. The CLI and Textual app compose separate Claude and Codex views in that order. A Codex selection carries the provider and slot identity, never just a shared slot number. See [Codex accounts](codex.md).
 
 ## Modules
 

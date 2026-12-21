@@ -3,29 +3,40 @@
 Codex's ChatGPT backend uses /wham/usage. Send only a workspace's access
 bearer to that fixed HTTPS origin, never a refresh token or API key. This is
 an internal endpoint; an unknown response is not a zero-usage reading.
+
+Readings and failed checks are kept in .cswap/usage.json by the store Claude
+accounts use, so a failure leaves the last numbers in place and holds off the
+next request. A row belongs to an account ID, not to a slot number.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from http.client import HTTPException
 
-from claude_swap import paths, printer
+from claude_swap import oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import USAGE_API_KEY
 from claude_swap.models import AccountSnapshot, org_tag_shown
 from claude_swap.settings import load_ui_settings
-from claude_swap.usage_store import UsageEntry
+from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 
 from . import daemon
 from .auth import Login, check_storage
 from .refresh import DeadLogin
 from .store import Account, Store
+
+REUSE_S = 60  # how long the dashboard shows a reading before asking again
+_REFUSED_WAIT_S = 60  # before asking again with a login the server refused
+_FAILURES = {"http-429": "rate limited"}  # any other failed request is "unavailable"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -33,11 +44,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _fingerprint(login: Login) -> str:
+    return hashlib.sha256(login.access.encode()).hexdigest()
+
+
+def _windows(limits: dict) -> list[dict]:
+    reported = [w for w in (limits.get("primary_window"), limits.get("secondary_window")) if w]
+    windows = []
+    for window in reported:
+        used = window["used_percent"]
+        seconds = window["limit_window_seconds"]
+        reset = window.get("reset_at")
+        if type(used) not in (float, int) or not 0 <= used <= 100:
+            continue
+        if type(seconds) is not int or seconds <= 0:
+            continue
+        windows.append({"usedPercent": used, "seconds": seconds,
+                        "resetAt": reset if type(reset) is int else None})
+    if reported and not windows:
+        raise ValueError("unreadable windows")
+    return windows
+
+
 def fetch_usage(login: Login) -> dict:
+    """One check: a ``state``, with the reading or, if the request failed, its ``error``."""
     if not login.access:
         return {"state": "API key"}
     if login.expired:
         return {"state": "login expired"}
+    retry_after = None
     try:
         request = urllib.request.Request(
             "https://chatgpt.com/backend-api/wham/usage",
@@ -46,36 +81,24 @@ def fetch_usage(login: Login) -> dict:
         )
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=4) as response:
             payload = json.loads(response.read(512 * 1024))
-            limits = payload["rate_limit"]
-        windows = []
-        for name in ("primary_window", "secondary_window"):
-            window = limits.get(name)
-            if not window:
-                continue
-            used = window["used_percent"]
-            seconds = window["limit_window_seconds"]
-            reset = window.get("reset_at")
-            if type(used) not in (float, int) or not 0 <= used <= 100:
-                continue
-            if type(seconds) is not int or seconds <= 0:
-                continue
-            windows.append({"usedPercent": used, "seconds": seconds,
-                            "resetAt": reset if type(reset) is int else None})
-        if windows:
-            reading = {"state": "ok", "windows": windows}
-            plan = payload.get("plan_type")
-            if isinstance(plan, str) and plan.isprintable() and len(plan) <= 40:
-                reading["plan"] = plan.replace("_", " ").title()
-            return reading
+        windows = _windows(payload["rate_limit"] or {})
+        if not windows:
+            return {"state": "unavailable"}  # answered: no limits to show
+        reading = {"state": "ok", "windows": windows}
+        plan = payload.get("plan_type")
+        if isinstance(plan, str) and plan.isprintable() and len(plan) <= 40:
+            reading["plan"] = plan
+        return reading
     except urllib.error.HTTPError as exc:
+        error, retry_after = oauth._classify_usage_error(exc)
         exc.close()
         if exc.code == 401:
-            return {"state": "login expired"}
-        if exc.code == 429:
-            return {"state": "rate limited"}
-    except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        pass
-    return {"state": "unavailable"}
+            return {"state": "login expired", "refused": _fingerprint(login)}
+    except (OSError, HTTPException) as exc:
+        error, _ = oauth._classify_usage_error(exc)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        error = "bad-response"
+    return {"state": _FAILURES.get(error, "unavailable"), "error": error, "retryAfter": retry_after}
 
 
 def _usage(login: Login) -> dict:
@@ -91,17 +114,71 @@ def _usage(login: Login) -> dict:
     return fetch_usage(renewed) if renewed else reading
 
 
+def _outcome(reading: dict) -> FetchRecord:
+    """What to store. Login states are worked out again on every pass."""
+    state = reading["state"]
+    if state == "ok":
+        return FetchRecord(usage={k: v for k, v in reading.items() if k != "state"})
+    if "error" in reading:
+        return FetchRecord(error=reading["error"], retry_after_s=reading["retryAfter"])
+    if state == "unavailable":
+        return FetchRecord()
+    return FetchRecord(sentinel=state, rejected_fp=reading.get("refused"))
+
+
+def _settled(entry: UsageEntry, login: Login, reuse_s: float) -> str | None:
+    """The state to show without another request, or None to ask."""
+    now = time.time()
+    since_attempt = now - (entry.last_attempt_at or 0)
+    if entry.rejected_fingerprint and entry.rejected_fingerprint == _fingerprint(login):
+        return "login expired" if since_attempt < _REFUSED_WAIT_S else None
+    if entry.in_backoff(now):
+        return _FAILURES.get(entry.last_error, "unavailable")
+    if login.expired:
+        return "login expired" if since_attempt < reuse_s else None
+    if entry.last_error or entry.fetched_at is None or now - entry.fetched_at >= reuse_s:
+        return None
+    return "ok" if entry.last_good else "unavailable"
+
+
+def _show(row: dict, state: str, entry: UsageEntry) -> None:
+    row["entry"] = entry
+    row["usage"] = {"state": state}
+    if state == "ok":
+        row["usage"]["windows"] = entry.last_good["windows"]
+
+
+def _ask(pending: list[tuple[dict, Login]], cache: UsageStore, identities: dict) -> None:
+    # Claim first: with a store that can't be written, nothing would hold off the next request.
+    claims = cache.claim([row["number"] for row, login in pending if login.access], identities)
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        readings = list(workers.map(_usage, (login for _, login in pending)))
+    outcomes = {row["number"]: _outcome(reading) for (row, _), reading in zip(pending, readings)}
+    now = time.time()
+    with suppress(ClaudeSwitchError, OSError):
+        cache.record(outcomes, identities, claims)
+    stored = cache.entries(identities)
+    for (row, _), reading in zip(pending, readings):
+        outcome, entry = outcomes[row["number"]], stored[row["number"]]
+        if outcome.error:
+            entry = replace(entry, last_error=outcome.error)
+        elif not outcome.sentinel:
+            entry = UsageEntry(last_good=outcome.usage, fetched_at=now, age_s=0.0)
+        _show(row, reading["state"], entry)
+
+
 def account_info(account: Account) -> dict:
     return {"number": str(account.number), "email": account.email or None,
             "alias": account.alias or None, "workspace": account.workspace or None,
             "disabled": account.disabled, "label": account.label}
 
 
-def snapshot(*, status: bool = False, cache: dict | None = None, full: bool = False, internal: bool = False) -> dict:
+def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False) -> dict:
     store = Store()
     result = {"schemaVersion": 1, "activeAccountNumber": None, "accounts": []}
     if not store.index.exists():
         return result
+    cache = UsageStore(store.root, time.time)
     pending = []
     try:
         with store.locked():
@@ -113,6 +190,8 @@ def snapshot(*, status: bool = False, cache: dict | None = None, full: bool = Fa
                 result["error"] = "Cannot read live file-backed Codex login."
             if internal:
                 result["total"] = len(store.accounts)
+            identities = {str(a.number): (a.email, a.uid) for a in store.accounts}
+            entries = cache.entries(identities)
             for account in store.accounts:
                 active = live is not None and live.uid == account.uid
                 if active:
@@ -120,49 +199,40 @@ def snapshot(*, status: bool = False, cache: dict | None = None, full: bool = Fa
                 if status and not active:
                     continue
                 row = account_info(account)
-                if internal:
-                    row["uid"] = account.uid
+                row["uid"] = account.uid
                 row["active"] = active
-                row["usage"] = {"state": "unavailable"}
                 result["accounts"].append(row)
+                entry = entries[row["number"]]
+                _show(row, "unavailable", entry)
                 try:
                     login = live if active else Login.read(store.profile(account.uid))
                 except (OSError, ClaudeSwitchError):
                     login = None
-                if not login or login.uid != account.uid:
-                    row["usage"] = {"state": "sign in again"}
-                    continue
-                cached = cache.get(login.uid) if cache is not None else None
-                if not full and cached and time.monotonic() - cached[0] < 60:
-                    row["usage"] = cached[1]
-                    if internal:
-                        row["fetchedAt"] = cached[2]
+                if not login or login.uid != account.uid or store.is_dead(login):
+                    _show(row, "sign in again", entry)
+                elif state := _settled(entry, login, reuse_s):
+                    _show(row, state, entry)
                 else:
                     pending.append((row, login))
             if live and result["activeAccountNumber"] is None:
                 result["error"] = "Live Codex login not managed. Run 'cswap codex add'."
     except (ClaudeSwitchError, OSError):
         result["error"] = "Cannot read Codex accounts. Check the store and retry."
-        return result
+        return _finish(result, internal)
     if result["activeAccountNumber"] and daemon.may_be_stale():
         result["warning"] = daemon.NOTE
     if pending:
-        with ThreadPoolExecutor(max_workers=4) as workers:
-            readings = workers.map(_usage, (login for _, login in pending))
-            for (row, login), usage in zip(pending, readings):
-                row["usage"] = usage
-                fetched_at = time.time()
-                if internal:
-                    row["fetchedAt"] = fetched_at
-                if cache is not None:
-                    cache[login.uid] = (time.monotonic(), usage, fetched_at)
-    # Plan labels are presentation metadata, not part of the usage JSON contract.
-    for row in result["accounts"]:
-        if "plan" in row["usage"]:
-            row["usage"] = row["usage"].copy()
-            plan = row["usage"].pop("plan")
-            if internal:
-                row["plan"] = plan
+        try:
+            _ask(pending, cache, identities)
+        except (ClaudeSwitchError, OSError):
+            result["error"] = "Cannot save Codex usage. Check the store and retry."
+    return _finish(result, internal)
+
+
+def _finish(result: dict, internal: bool) -> dict:
+    if not internal:
+        for row in result["accounts"]:
+            del row["uid"], row["entry"]
     return result
 
 
@@ -172,13 +242,8 @@ def _duration(seconds: int) -> str:
             return f"{seconds // size}{unit}"
 
 
-def _entry(reading: dict, fetched_at: float) -> UsageEntry:
+def _measurement(reading: dict) -> dict:
     """Adapt the provider's durations, not the primary/secondary positions."""
-    if reading["state"] == "API key":
-        return UsageEntry(sentinel=USAGE_API_KEY)
-    if reading["state"] != "ok":
-        state = reading["state"]
-        return UsageEntry(last_error=None if state == "unavailable" else state)
     measurement = {}
     for window in reading["windows"]:
         seconds = window["seconds"]
@@ -194,23 +259,38 @@ def _entry(reading: dict, fetched_at: float) -> UsageEntry:
         else:
             item["name"] = _duration(seconds)
             measurement.setdefault("other_windows", []).append(item)
-    return UsageEntry(last_good=measurement, fetched_at=fetched_at,
-                      age_s=max(0, time.time() - fetched_at))
+    return measurement
+
+
+def _drawn(state: str, entry: UsageEntry) -> UsageEntry:
+    """The entry as Claude's views draw one. "sign in again" is a note of its
+    own, so old numbers can't hide it. Other failures are shown with them."""
+    if state == "API key":
+        return UsageEntry(sentinel=USAGE_API_KEY)
+    if entry.last_good:
+        entry = replace(entry, last_good=_measurement(entry.last_good))
+    if state == "sign in again":
+        return replace(entry, sentinel=state)
+    if state == "login expired":
+        return replace(entry, last_error=state)
+    return entry
 
 
 def card(row: dict) -> AccountSnapshot:
     """Only the presentation model is shared; identifiers stay provider-local."""
-    fetched_at = row.get("fetchedAt", time.time())
+    entry = row["entry"]
     workspace = row["workspace"] or ""
     label = row["email"] or ("ChatGPT" if workspace else "API key")
-    plan = None
-    if row.get("plan"):
-        plan = {"plan": {"planDisplayName": row["plan"]}, "fetchedAt": fetched_at}
+    plan = (entry.last_good or {}).get("plan")
+    if plan:
+        name = plan.replace("_", " ").title()
+        plan = {"plan": {"planDisplayName": name}, "fetchedAt": entry.fetched_at}
     return AccountSnapshot(
         number=row["number"], email=label, alias=row["alias"] or "",
         org_name=workspace[:8], org_uuid=workspace, is_active=row["active"],
         disabled=row["disabled"], kind="oauth" if workspace else "api_key",
-        switchable=True, usage=_entry(row["usage"], fetched_at), subscription_plan=plan,
+        switchable=True, usage=_drawn(row["usage"]["state"], entry),
+        subscription_plan=plan or None,
     )
 
 

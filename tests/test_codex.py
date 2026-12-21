@@ -244,22 +244,21 @@ def test_usage_windows_cache_and_secret_redaction(store, pair, monkeypatch):
         }}).encode())
 
     monkeypatch.setattr(views.urllib.request, "build_opener", lambda *_: Mock(open=open_request))
-    cache = {}
-    first = views.snapshot(cache=cache)
-    assert views.snapshot(cache=cache) == first
+    first = views.snapshot()
+    assert views.snapshot(reuse_s=60) == first
     assert len(calls) == 2
     assert {req.get_header("Chatgpt-account-id") for req in calls} == {"one", "two"}
-    rendered = views.text(first)
+    rendered = views.text(views.snapshot(reuse_s=60, internal=True))
     assert "├ 5h:" in rendered and "17%" in rendered
     assert "└ 7d:" in rendered and "31%" in rendered
     assert all(s not in json.dumps(first) + rendered for s in ("secret-refresh", "header.", pair[0].uid))
-    assert len(views.snapshot(status=True, cache=cache)["accounts"]) == 1
+    assert len(views.snapshot(status=True, reuse_s=60)["accounts"]) == 1
 
 
 @pytest.mark.parametrize("error", [OSError(), urllib.error.HTTPError("", 401, "", {}, None), ValueError()])
 def test_usage_error_retains_accounts(store, pair, monkeypatch, error):
     monkeypatch.setattr(views.urllib.request, "build_opener", Mock(side_effect=error))
-    result = views.snapshot()
+    result = views.snapshot(internal=True)
     assert len(result["accounts"]) == 2
     assert "usage unavailable" in views.text(result)
 
@@ -276,7 +275,8 @@ def test_expired_and_api_credentials_are_not_sent(store, monkeypatch):
 @pytest.fixture
 def server(monkeypatch):
     """Grants each refresh token once and answers usage for any login it issued."""
-    seen = types.SimpleNamespace(grants=[], error=None, during=lambda: None)
+    seen = types.SimpleNamespace(grants=[], error=None, during=lambda: None,
+                                 checks=[], usage_error=None, usage_during=lambda: None)
 
     def grant(request, timeout):
         assert request.full_url == "https://auth.openai.com/oauth/token"
@@ -293,7 +293,11 @@ def server(monkeypatch):
         }).encode())
 
     def usage(request, timeout):
-        return io.BytesIO(json.dumps({"rate_limit": {
+        seen.checks.append(request.get_header("Chatgpt-account-id"))
+        seen.usage_during()
+        if seen.usage_error:
+            raise seen.usage_error
+        return io.BytesIO(json.dumps({"plan_type": "plus", "rate_limit": {
             "primary_window": {"used_percent": 5, "limit_window_seconds": 18000}}}).encode())
 
     monkeypatch.setattr(refresh, "open_no_redirect", grant)
@@ -370,6 +374,75 @@ def test_logins_left_to_codex(store, pair, server, monkeypatch, case):
     (profile / "auth.json").write_text(json.dumps(doc))
     assert states() == ["ok", "login expired"]
     assert not server.grants
+
+
+def http_error(status, **headers):
+    return urllib.error.HTTPError("", status, "", headers, io.BytesIO())
+
+
+def later(monkeypatch, seconds):
+    now = time.time() + seconds
+    monkeypatch.setattr("claude_swap.codex.store.time.time", lambda: now)
+
+
+def test_failed_check_keeps_the_last_reading_and_waits(store, server, monkeypatch):
+    (store.home / "auth.json").write_bytes(chat(expires=int(time.time()) + 86400))
+    store.add()
+    assert states() == ["ok"]
+    later(monkeypatch, 600)
+    server.usage_error = http_error(429, **{"Retry-After": "120"})
+    for _ in range(2):  # the second pass is still waiting
+        view = views.snapshot(internal=True)
+        assert view["accounts"][0]["usage"] == {"state": "rate limited"}
+        rendered = views.text(view)
+        assert "last read 10m ago (http-429)" in rendered and "5%" in rendered and "Plus" in rendered
+    assert len(server.checks) == 2
+    server.usage_error = None
+    later(monkeypatch, 121)
+    assert states() == ["ok"] and len(server.checks) == 3
+    assert "last read" not in views.text(views.snapshot(internal=True))
+
+
+def test_dead_login_is_not_hidden_by_old_numbers(store, pair, server):
+    assert states() == ["ok", "ok"]
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+    server.error = 400, {"error": "invalid_grant"}
+    for _ in range(2):
+        rendered = views.text(views.snapshot(internal=True)).split("office")[1]
+        assert rendered.index("sign in again") < rendered.index("last seen 5% used")
+        assert "5h" not in rendered
+    assert server.checks.count("two") == 1 and len(server.grants) == 1
+
+
+def test_refused_login_waits_until_it_is_replaced(store, server):
+    live = store.home / "auth.json"
+    live.write_bytes(chat())
+    store.add()
+    server.usage_error = http_error(401)
+    assert states() == states() == ["login expired"]
+    assert len(server.checks) == 1
+    server.usage_error = None
+    live.write_bytes(chat(expires=int(time.time()) + 1000))
+    assert states() == ["ok"]
+
+
+def test_reused_slot_never_shows_the_previous_account(store, pair, server, monkeypatch):
+    assert states() == ["ok", "ok"]
+
+    def replace_account():
+        server.usage_during = lambda: None
+        store.edit("2", "remove")
+        assert signin(monkeypatch, store, chat("three"), "new").number == 2
+
+    # Once between two checks, once while a check of the old account is running.
+    server.usage_during = replace_account
+    states()
+    server.usage_error = OSError()
+    row = views.snapshot(internal=True)["accounts"][1]
+    assert row["alias"] == "new" and row["usage"] == {"state": "unavailable"}
+    assert row["entry"].last_good is None
+    assert "5%" not in views.text(views.snapshot(internal=True)).split("new")[1]
 
 
 def test_claudex_swap_does_not_offer_or_install_upstream_updates(monkeypatch, capsys):
@@ -555,7 +628,7 @@ def test_custom_duration_and_passed_reset_in_all_views(store, pair, monkeypatch)
         {"seconds": 18000, "usedPercent": 98, "resetAt": int(time.time()) - 60},
     ]}
     monkeypatch.setattr(views, "fetch_usage", lambda _: reading)
-    view = views.snapshot()
+    view = views.snapshot(internal=True)
     acc = views.card(view["accounts"][0])
     for rendered in (views.text(view), account_card_text(acc, 110).plain,
                      mini_account_text(acc, time.time()).plain):
@@ -596,7 +669,7 @@ def test_daemon_restart_rechecks_selection(store, pair, monkeypatch):
 def test_daemon_warning_preserves_disk_identity(store, pair, monkeypatch):
     monkeypatch.setattr("claude_swap.codex.daemon.may_be_stale", lambda: True)
     monkeypatch.setattr(views, "fetch_usage", lambda _: {"state": "unavailable"})
-    view = views.snapshot(status=True)
+    view = views.snapshot(status=True, internal=True)
     assert view["activeAccountNumber"] == "1"
     assert "--no-daemon" in views.text(view, status=True)
 

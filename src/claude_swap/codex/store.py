@@ -386,6 +386,21 @@ class Store:
             self._save()
             return account
 
+    def _last_renewal(self, login: Login) -> dict:
+        """What came of the last attempt to renew exactly this login."""
+        path = self.profile(login.uid) / "renewal.json"
+        last = _read_json(path) if path.exists() else None
+        if isinstance(last, dict) and last.get("login") == hashlib.sha256(login.raw).hexdigest():
+            return last
+        return {}
+
+    def is_dead(self, login: Login) -> bool:
+        """Whether the server has refused to renew this login for good."""
+        try:
+            return bool(self._last_renewal(login).get("dead"))
+        except (CodexError, OSError):
+            return False
+
     def renew(self, seen: Login) -> Login | None:
         """Renew a login its owner isn't renewing. None means try again later.
 
@@ -420,12 +435,11 @@ class Store:
                 atomic_write_text(attempt, json.dumps({"login": digest, **outcome}),
                                   follow_symlinks=False)
 
-            last = _read_json(attempt) if attempt.exists() else None
-            if isinstance(last, dict) and last.get("login") == hashlib.sha256(login.raw).hexdigest():
-                if last.get("dead"):
-                    raise refresh.DeadLogin
-                if time.time() < last.get("retryAt", 0):
-                    return None
+            last = self._last_renewal(login)
+            if last.get("dead"):
+                raise refresh.DeadLogin
+            if time.time() < last.get("retryAt", 0):
+                return None
             # Written first: if this fails, so would saving the new login.
             note(login.raw, retryAt=time.time() + 60)
             try:

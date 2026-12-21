@@ -302,7 +302,7 @@ class AccountListScreen(Screen):
         new_stamps = {acc.number: acc.usage.fetched_at for acc in snap.accounts}
         for row in (self.app.codex_view or {}).get("accounts", []):
             if row["usage"]["state"] == "ok":
-                new_stamps["codex:" + row["uid"]] = row.get("fetchedAt")
+                new_stamps["codex:" + row["uid"]] = row["entry"].fetched_at
         if self._stamps:
             changed = {
                 num

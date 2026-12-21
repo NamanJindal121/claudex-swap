@@ -68,7 +68,6 @@ class CswapApp(App):
         self.source = SnapshotSource(switcher)
         self._codex_refreshing = False
         self._include_codex = include_codex
-        self._codex_cache = {}
         self._store_only = False
         self._full_next = False
         self._normal_refreshing = False
@@ -136,7 +135,7 @@ class CswapApp(App):
     def _codex_refresh(self, full: bool) -> None:
         view = None
         if codex.configured():
-            view = codex_views.snapshot(cache=self._codex_cache, full=full, internal=True)
+            view = codex_views.snapshot(reuse_s=0 if full else codex_views.REUSE_S, internal=True)
         self.call_from_thread(self._apply_codex, view)
 
     def _apply_codex(self, view: dict | None) -> None:
