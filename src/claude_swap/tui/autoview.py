@@ -38,7 +38,7 @@ from claude_swap.lines import binding_window
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
-from claude_swap.tui.codexauto import CodexAuto
+from claude_swap.tui.codexauto import CodexAuto, ProxyAuto
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import AccountsPanel, fit_login, login_segment
@@ -75,6 +75,7 @@ class AutoScreen(Screen):
         Binding("l", "toggle_live(False)", "Go live / dry-run"),
         Binding("l", "toggle_live(True)", "Claude live / dry-run"),
         Binding("o", "toggle_codex", "Codex live / dry-run"),
+        Binding("p", "toggle_proxy", "Proxy"),
         Binding("t", "adjust_threshold", "Threshold"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
@@ -105,6 +106,7 @@ class AutoScreen(Screen):
                 yield Static("", id="auto-summary")
             yield Static("", id="candidates")
             yield CodexAuto(id="codex-auto")
+            yield ProxyAuto(id="proxy-auto")
         yield RichLog(id="event-log", highlight=False, markup=False, wrap=True)
         yield Footer()
 
@@ -159,6 +161,8 @@ class AutoScreen(Screen):
             return False  # hidden and inert until adjust mode is armed
         if action == "toggle_codex":
             return self.app.codex_listed
+        if action == "toggle_proxy":
+            return self.app.proxy_set_up
         if action == "toggle_live":
             return parameters == (self.app.codex_listed,)
         return True
@@ -299,6 +303,9 @@ class AutoScreen(Screen):
 
     def action_toggle_codex(self) -> None:
         self._codex.toggle()
+
+    def action_toggle_proxy(self) -> None:
+        self.query_one(ProxyAuto).toggle()
 
     def action_toggle_live(self, _codex_listed: bool) -> None:
         if self._engine is None:

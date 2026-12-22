@@ -51,7 +51,7 @@ Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In th
 
 ## Auto-switching
 
-Off by default. When the login in use reaches a switch line, cswap can move to another account, once Codex is idle. It changes this computer's account only, never [a proxy's](#the-account-a-proxy-uses).
+Off by default. When the login in use reaches a switch line, cswap can move to another account, once Codex is idle. It changes this computer's account only. A proxy can [switch by itself](#automatic-switching-on-the-proxy).
 
 ```bash
 cswap config set codex.autoSwitch true   # cswap auto then covers Codex accounts too
@@ -90,6 +90,7 @@ If you run a [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) proxy w
 cswap codex proxy --setup https://proxy.example.com   # asks for the proxy's key, or reads it from stdin
 cswap codex proxy                                     # the proxy's accounts and the one in use
 cswap codex proxy work                                # switch the proxy; this computer keeps its account
+cswap codex proxy --auto on                           # let the proxy switch by itself; `off` to stop
 cswap codex proxy --off                               # forget the address and the key
 ```
 
@@ -99,6 +100,17 @@ cswap codex proxy --off                               # forget the address and t
 - **The usage bars already include the proxy.** The limits belong to the ChatGPT account, so what the proxy uses counts in the same numbers.
 - **A slow proxy doesn't hold up a list.** cswap asks it in parallel with the usage checks and waits up to two seconds. Without an answer, one line says so and the mark is missing. The dashboard asks again every 30 seconds, or when you press `f`.
 - **The key** is sent only to the address you saved, over HTTPS or to this computer (`http://localhost`), and never along a redirect.
+
+### Automatic switching on the proxy
+
+`cswap codex proxy --auto on` lets the proxy move on by itself when the account it uses is at its limit, signed out or disabled. This needs version 0.2.0 or newer of the [`account-switch` plugin](https://github.com/Chaitanya-Keyal/cpa-plugin-account-switch), which does the switching; its README has the exact rules.
+
+- **It is a setting on the proxy, not in cswap.** It applies to everyone who uses the proxy and stays on after cswap is closed, until you turn it off. It is separate from [auto-switching on this computer](#auto-switching): neither turns the other on.
+- **It needs a chosen account.** Until you choose one with `cswap codex proxy <account>`, it does nothing.
+- **The proxy stays where it moved.** It doesn't go back when the earlier account has quota again. If you choose an account that is still at its limit, the next request moves the proxy on again.
+- **Where you see it.** `cswap codex proxy` says whether it is on and, after an automatic switch, when it happened, from which account and why. While it is on, `cswap list` and `cswap codex list` say the same. The dashboard's auto-switch page (`g`) shows it too, and `p` turns it on, after a confirmation, or off.
+
+`at its limit` in `cswap codex proxy` means a usage limit. `paused after an error` means the proxy leaves the account alone for a while after another kind of failure.
 
 ## Storage and concurrency
 

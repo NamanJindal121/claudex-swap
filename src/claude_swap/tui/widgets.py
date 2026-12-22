@@ -500,6 +500,8 @@ class AccountsPanel(Static):
             result.append("\n" + notice["text"], style=palette.sev_warn)
         if view.get("proxyNote"):
             result.append("\n" + view["proxyNote"], style="dim")
+        if self._show_minis and view.get("proxy", {}).get("auto"):
+            result.append("\n" + codex_views.proxy_auto_line(True, view["proxyAuto"]), style="dim")
         if codex_accounts:
             result.append("\n")
             result.append(self._account_panel(codex_accounts, codex=True))

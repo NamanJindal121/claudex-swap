@@ -102,17 +102,17 @@ MenuItem:disabled Static { color: $secondary; }
     padding: 1 2;
 }
 
-#auto-title-row, #codex-title-row {
+#auto-title-row, #codex-title-row, #proxy-title-row {
     height: 1;
     margin-bottom: 1;
 }
 
-#mode-badge, #codex-badge {
+#mode-badge, #codex-badge, #proxy-badge {
     width: auto;
     text-style: bold;
 }
 
-#mode-badge.dry, #codex-badge.dry {
+#mode-badge.dry, #codex-badge.dry, #proxy-badge.dry {
     background: $panel;
     color: $warning;
 }
@@ -122,23 +122,25 @@ MenuItem:disabled Static { color: $secondary; }
     color: $background;
 }
 
-#auto-summary, #codex-summary {
+#auto-summary, #codex-summary, #proxy-summary {
     width: 1fr;
     color: $secondary;
     padding-left: 2;
 }
 
-.with-codex #auto-title-row, #codex-title-row { margin-bottom: 0; }
+.with-codex #auto-title-row, #codex-title-row, #proxy-title-row { margin-bottom: 0; }
 
-#codex-auto {
+#codex-auto, #proxy-auto {
     height: auto;
     margin-top: 1;
 }
 
-#codex-badge.live {
+#codex-badge.live, #proxy-badge.live {
     background: $info;
     color: $background;
 }
+
+#proxy-text { height: auto; color: $secondary; }
 
 #candidates, #codex-candidates {
     height: auto;

@@ -91,6 +91,7 @@ class CswapApp(App):
         self._detected = detected  # terminal background sensed pre-driver, or None
         self.source = SnapshotSource(switcher)
         self._codex_refreshing = False
+        self._proxy_changed: proxy.Answer | None = None  # while a refresh was under way
         self._include_codex = include_codex
         self._store_only = False
         self._full_next = False
@@ -171,6 +172,10 @@ class CswapApp(App):
     def _apply_codex(self, view: dict | None) -> None:
         self._codex_refreshing = False
         waited = self.waiting_codex_row
+        changed, self._proxy_changed = self._proxy_changed, None
+        if changed and view and "proxy" in view:
+            # The proxy may have been asked before it was changed.
+            codex_views.mark_proxy(view, changed, internal=True)
         self.codex_view = view
         self._codex_known = True
         self._update_switch_targets()
@@ -478,12 +483,35 @@ class CswapApp(App):
             self.call_from_thread(self._show_proxy, proxy.Answer("ok", there))
             name = only["email"] if only else codex_views.proxy_name(Store(), there.current)
             print(f"The proxy {'now' if switched else 'already'} uses {name}.")
+            if note := codex_views.moves_on_note(there):
+                self.call_from_thread(self.notify, note, severity="warning")
 
         if row or only:
             self._start_action("Switch the proxy", switch)
 
+    def do_set_proxy_auto(self, on: bool) -> None:
+        """Turn the proxy's own automatic switching on or off."""
+        def change():
+            remote = proxy.load(Store().root)
+            if not remote:
+                raise CodexError(proxy.NOT_SET_UP)
+            try:
+                there, _ = remote.set_auto(on)
+            except proxy.ProxyError as exc:
+                if not exc.sent:
+                    raise
+                self.call_from_thread(self._show_proxy, proxy.UNCERTAIN)
+                self.call_from_thread(self.notify, str(exc), severity="warning")
+                return
+            self.call_from_thread(self._show_proxy, proxy.Answer("ok", there))
+            print(f"Automatic switching on the proxy is now {'on' if on else 'off'}.")
+
+        self._start_action("Automatic switching on the proxy", change)
+
     def _show_proxy(self, answer: proxy.Answer) -> None:
         """Repaint immediately, without waiting for the next usage check."""
+        if self._codex_refreshing:
+            self._proxy_changed = answer
         if self.proxy_set_up:
             view = dict(self.codex_view)
             view["accounts"] = [row.copy() for row in view["accounts"]]

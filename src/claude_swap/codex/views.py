@@ -290,18 +290,28 @@ def mark_proxy(result: dict, answer: proxy.Answer, internal: bool) -> None:
     known, there = answer.state == "ok", answer.accounts
     matched = set()
     selected = None
+    numbers, names = {}, {}
     for row in result["accounts"]:
         account = there.find(row["email"], row["workspace"])
         row["onProxy"] = account is not None if known else None
         row["proxyActive"] = (account is not None and account.id == there.selected) if known else None
         if row["proxyActive"]:
             selected = row["number"]
-        matched |= {a.id for a in there.accounts if a.is_same(row["email"], row["workspace"])}
+        same = {a.id for a in there.accounts if a.is_same(row["email"], row["workspace"])}
+        matched |= same
+        numbers |= dict.fromkeys(same, row["number"])
+        names |= dict.fromkeys(same, row["label"])
+    move = there.last_move
     result["proxy"] = {"state": answer.state, "selected": selected,
-                       "selectedOnlyOnProxy": there.selected is not None and selected is None}
+                       "selectedOnlyOnProxy": there.selected is not None and selected is None,
+                       "auto": there.auto, "lastAutoSwitch": move and {
+                           "from": numbers.get(move.source), "to": numbers.get(move.target),
+                           "at": move.at or None, "reason": move.reason or None}}
     if internal:
         result["proxyNote"] = answer.note
         others = [a for a in there.accounts if a.id not in matched]
+        names |= {a.id: _proxy_label(a, others) for a in others}
+        result["proxyAuto"] = proxy_auto(there, names)
         result["proxyOnly"] = [{"id": a.id, "email": _proxy_label(a, others), "active": a.id == there.selected,
                                 "identity": (a.email, a.workspace)} for a in others]
 
@@ -389,12 +399,13 @@ def _finish(result: dict, internal: bool, status: bool) -> dict:
 
 def _proxy_state(account: proxy.ProxyAccount) -> str:
     """What the proxy says about one of its logins. Nothing for one that works."""
-    if account.status == "limited":
+    what = {"limited": "at its limit", "paused": "paused after an error"}.get(account.status)
+    if what:
         try:
             countdown, clock = oauth.format_reset(account.retry_at)
-            return f"at its limit until {clock}, in {countdown}"
+            return f"{what} until {clock}, in {countdown}"
         except (OSError, OverflowError, TypeError, ValueError):
-            return "at its limit"
+            return what
     return {"ok": "", "signed-out": "signed out on the proxy"}.get(account.status, account.status)
 
 
@@ -414,11 +425,62 @@ def proxy_name(store: Store, account: proxy.ProxyAccount) -> str:
     return f"Codex Account-{own['number']} ({own['label']})" if own else account.label
 
 
+_LEFT = {"limited": "was at its limit", "signed-out": "was signed out", "disabled": "was disabled"}
+
+
+def _last_move(there: proxy.Accounts, names: dict[str, str]) -> str:
+    """How the proxy came to the account it uses, if it moved there by itself.
+    ``names`` has its accounts by ID."""
+    move = there.last_move
+    if not there.auto or not move or move.target != there.selected:
+        return ""
+    text = f"It moved from {names.get(move.source, 'a login that was removed')}"
+    if move.reason in _LEFT:
+        text += f", which {_LEFT[move.reason]},"
+    text += f" to {names[move.target]}"
+    try:
+        return f"{text} at {oauth.format_reset(move.at)[1]}"
+    except (OSError, OverflowError, TypeError, ValueError):
+        return text
+
+
+_CHOOSE = "It does nothing until you choose an account: cswap codex proxy <account>"
+
+
+def proxy_auto(there: proxy.Accounts, names: dict[str, str]) -> str:
+    """What to say below whether the proxy's own switching is on."""
+    return _CHOOSE if there.auto and not there.selected else _last_move(there, names)
+
+
+def proxy_auto_line(auto: bool, note: str) -> str:
+    return f"Automatic switching on the proxy is {'on' if auto else 'off'}" + (f". {note}" if note else "")
+
+
+def proxy_auto_help(there: proxy.Accounts) -> str:
+    """What the setting just made means."""
+    if not there.auto:
+        return "It stays on the account it uses, even at a limit."
+    text = ("It changes account when the one it uses is at its limit, signed out or disabled, for everyone "
+            "who uses the proxy, until you turn it off.")
+    if not there.selected:
+        text += f" {_CHOOSE}"
+    return text
+
+
+def moves_on_note(there: proxy.Accounts) -> str:
+    """A warning after a choice that the proxy's own switching will undo."""
+    if not there.moves_on:
+        return ""
+    return (f"That account is {_proxy_state(there.current) or there.current.status}. Automatic switching is on, "
+            "so the proxy moves on with its next request if another account is usable.")
+
+
 def proxy_text(store: Store, there: proxy.Accounts) -> str:
     """The proxy's accounts, under the numbers and names they have in cswap."""
     lines = [printer.bolded("Accounts on the proxy:")]
     rows = list(zip(there.accounts, _own(store, there.accounts)))
     others = [account for account, own in rows if not own]
+    names = {account.id: own["label"] if own else _proxy_label(account, others) for account, own in rows}
     for account, own in rows:
         name = account.label if own else _proxy_label(account, others)
         if own and own["alias"]:
@@ -431,6 +493,8 @@ def proxy_text(store: Store, there: proxy.Accounts) -> str:
         lines.append(line + "".join(printer.muted(f" · {note}") for note in notes if note))
     if not there.accounts:
         lines.append(printer.dimmed("  none"))
+    lines.append(printer.dimmed(proxy.TOO_OLD if there.auto is None
+                                else proxy_auto_line(there.auto, proxy_auto(there, names))))
     return "\n".join(lines)
 
 
@@ -541,6 +605,8 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
         lines.append(printer.dimmed(view["warning"]))
     if view.get("proxyNote"):
         lines.append(printer.dimmed(view["proxyNote"]))
+    if view.get("proxy", {}).get("auto") and "proxyAuto" in view:
+        lines.append(printer.dimmed(proxy_auto_line(True, view["proxyAuto"])))
     cards = [card(row) for row in view["accounts"]]
     if not cards and not view.get("proxyOnly"):
         if not view.get("error"):
