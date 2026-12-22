@@ -21,12 +21,14 @@ _DIM = "\033[2m"
 _PALETTES: dict[str, dict[str, str]] = {
     "dark": {
         "accent": "\033[38;5;173m",  # warm salmon/terracotta (xterm 173)
+        "codex": "\033[38;5;110m",  # cool blue (xterm 110)
         "muted": "\033[38;5;250m",  # soft gray -- readable, but quieter than normal
         "red": "\033[31m",
         "yellow": "\033[33m",
     },
     "light": {
         "accent": "\033[38;2;149;76;42m",  # #954c2a burnt sienna
+        "codex": "\033[38;2;47;95;143m",  # #2f5f8f
         "muted": "\033[38;2;99;93;85m",  # #635d55
         "red": "\033[38;2;173;49;40m",  # #ad3128
         "yellow": "\033[38;2;121;89;17m",  # #795911 deep ochre
@@ -35,6 +37,7 @@ _PALETTES: dict[str, dict[str, str]] = {
 
 _colors_enabled: bool | None = None  # lazy-initialized
 _theme: str = "dark"
+_codex: bool = False
 
 
 def set_theme(name: str) -> None:
@@ -48,7 +51,25 @@ def current_theme() -> str:
     return _theme
 
 
+@contextlib.contextmanager
+def codex_accent():
+    """Use Codex's accent colour in place of Claude's inside this block."""
+    global _codex
+    saved = _codex
+    _codex = True
+    try:
+        yield
+    finally:
+        _codex = saved
+
+
+def codex_accent_active() -> bool:
+    return _codex
+
+
 def _pal(key: str) -> str:
+    if key == "accent" and _codex:
+        key = "codex"
     return _PALETTES[_theme][key]
 
 
