@@ -22,7 +22,7 @@ No live login yet? Skip `add`, use `cswap codex login --alias personal`, then `c
 
 `cswap` marks the active login **on disk**. Codex can reuse a shared app server that still has the previous login in memory, even after you quit the terminal UI. To check the disk login without disturbing existing sessions, run `codex --no-daemon` and use `/status` before sending a prompt.
 
-After saving any active work, run `codex app-server daemon restart` to reload the login for normal launches. Interactive switches offer to restart a running server; declining leaves the selection on disk. `cswap codex switch work --restart-daemon` opts in without a prompt. A restart can interrupt other clients. List and status warn if the login file appears newer than the server socket; this is a hint, not a live account check.
+After saving any active work, run `codex app-server daemon restart` to reload the login for normal launches. Interactive switches offer to restart a running server; declining leaves the selection on disk. `cswap codex switch work --restart-daemon` opts in without a prompt. A restart gives running turns up to a minute to finish, then interrupts them, and stops commands left running in the background. Open terminals reconnect by themselves. List and status warn if the login file appears newer than the server socket; this is a hint, not a live account check.
 
 ## Choosing an account
 
