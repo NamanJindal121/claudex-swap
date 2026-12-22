@@ -1,5 +1,6 @@
 """The Codex proxy, against a stand-in for its plugin on this machine."""
 
+import asyncio
 import contextlib
 import getpass
 import http.server
@@ -457,7 +458,45 @@ def test_a_paused_login_is_not_called_limited(set_up, monkeypatch, capsys):
     assert "paused after an error until" in out and "limit" not in out
 
 
+def test_an_older_answer_does_not_replace_a_change(store, set_up, monkeypatch):
+    # Windows' clock can stand still for 16 ms.
+    monkeypatch.setattr(proxy.time, "monotonic", lambda: 100.0)
+    set_up.auto, set_up.hold = True, threading.Event()
+    older = proxy.ask(store.root, reuse=False)
+    assert set_up.received.wait(5)
+    hold, set_up.hold = set_up.hold, None
+    proxy.load(store.root).set_auto(False)
+    hold.set()
+    assert older().accounts.auto is False
+    assert proxy.ask(store.root, reuse=True)().accounts.auto is False
+
+
 # --- dashboard ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_under_way_does_not_undo_a_change(store, set_up, tmp_path, monkeypatch):
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(110, 50)) as pilot:
+        await settle(pilot)
+        snapshot, asked, finish = views.snapshot, threading.Event(), threading.Event()
+
+        def slow(**options):
+            view = snapshot(**options)
+            asked.set()
+            finish.wait(10)
+            return view
+
+        monkeypatch.setattr(views, "snapshot", slow)
+        app.request_refresh()
+        assert await asyncio.to_thread(asked.wait, 5)
+        app.do_switch_proxy(row=app.codex_view["accounts"][0])
+        while app.busy:
+            await pilot.pause(0.01)
+        assert [row["proxyActive"] for row in app.codex_view["accounts"]] == [True, False]
+        finish.set()
+        await settle(pilot)
+        assert [row["proxyActive"] for row in app.codex_view["accounts"]] == [True, False]
 
 
 @pytest.mark.asyncio

@@ -91,6 +91,7 @@ class CswapApp(App):
         self._detected = detected  # terminal background sensed pre-driver, or None
         self.source = SnapshotSource(switcher)
         self._codex_refreshing = False
+        self._proxy_changed: proxy.Answer | None = None  # while a refresh was under way
         self._include_codex = include_codex
         self._store_only = False
         self._full_next = False
@@ -171,6 +172,10 @@ class CswapApp(App):
     def _apply_codex(self, view: dict | None) -> None:
         self._codex_refreshing = False
         waited = self.waiting_codex_row
+        changed, self._proxy_changed = self._proxy_changed, None
+        if changed and view and "proxy" in view:
+            # The proxy may have been asked before it was changed.
+            codex_views.mark_proxy(view, changed, internal=True)
         self.codex_view = view
         self._codex_known = True
         self._update_switch_targets()
@@ -505,6 +510,8 @@ class CswapApp(App):
 
     def _show_proxy(self, answer: proxy.Answer) -> None:
         """Repaint immediately, without waiting for the next usage check."""
+        if self._codex_refreshing:
+            self._proxy_changed = answer
         if self.proxy_set_up:
             view = dict(self.codex_view)
             view["accounts"] = [row.copy() for row in view["accounts"]]

@@ -11,6 +11,7 @@ or to this machine, and never along a redirect.
 from __future__ import annotations
 
 import json
+import math
 import re
 import ssl
 import threading
@@ -228,7 +229,7 @@ class Proxy:
         accounts = self._before_change()
         account = pick(accounts)
         if account.id == accounts.selected:
-            _remember(self, Answer("ok", accounts), time.monotonic())
+            _remember(self, Answer("ok", accounts), _moment())
             return accounts, False
         accounts = self._change(f"select?account={quote(account.id, safe='')}",
                                 "the switch. See what it uses now")
@@ -246,7 +247,7 @@ class Proxy:
         if accounts.auto is None:
             raise ProxyError(TOO_OLD)
         if accounts.auto == on:
-            _remember(self, Answer("ok", accounts), time.monotonic())
+            _remember(self, Answer("ok", accounts), _moment())
             return accounts, False
         accounts = self._change(f"auto?enabled={'true' if on else 'false'}",
                                 "the change. See whether it was made")
@@ -265,10 +266,10 @@ class Proxy:
             accounts = self._accounts(path, _PATIENT_S)
         except ProxyError as exc:
             if exc.sent:
-                _remember(self, UNCERTAIN, time.monotonic())
+                _remember(self, UNCERTAIN, _moment())
                 raise ProxyError(f"The proxy didn't confirm {what}: cswap codex proxy", sent=True) from None
             raise
-        _remember(self, Answer("ok", accounts), time.monotonic())
+        _remember(self, Answer("ok", accounts), _moment())
         return accounts
 
 
@@ -322,6 +323,16 @@ UNCERTAIN = Answer("unreachable", note="Proxy selection not confirmed. Checking 
 # What the proxy last answered: which proxy, when it was asked, and the answer.
 _last: tuple[Proxy, float, Answer] | None = None
 _last_lock = threading.Lock()
+_latest = 0.0
+
+
+def _moment() -> float:
+    """The time, always later than at the call before, to tell what was asked first.
+    Windows' own clock can stand still for 16 ms."""
+    global _latest
+    with _last_lock:
+        _latest = max(time.monotonic(), math.nextafter(_latest, math.inf))
+        return _latest
 
 
 def _remember(proxy: Proxy, answer: Answer, asked: float) -> Answer:
@@ -346,7 +357,7 @@ class Question:
     nothing for longer than ``WAIT_S``."""
 
     def __init__(self, proxy: Proxy, *, reuse: bool) -> None:
-        self._proxy, self._asked = proxy, time.monotonic()
+        self._proxy, self._asked = proxy, _moment()
         last = _last
         self._answer = None
         if (reuse and last and last[0] == proxy and last[2] is not UNCERTAIN
