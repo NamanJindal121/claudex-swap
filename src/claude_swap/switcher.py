@@ -551,7 +551,7 @@ def _bar_row_widths(
 def account_heading(
     num: int | str, email: str, *, alias: str, active: bool, disabled: bool,
     tag: str | None, plan: dict | None, now: float, layout: BarLayout | None,
-    usable_in: str | None = None,
+    usable_in: str | None = None, proxy: bool = False,
 ) -> str:
     """One list header, in the same layout as the usage rows below it."""
     if layout is not None:
@@ -563,7 +563,7 @@ def account_heading(
         header = list_view.account_header(
             layout.palette, num, email, alias=alias, tag=tag, active=active,
             disabled=disabled, plan=plan["plan"] if plan else None,
-            plan_age=plan_age, usable_in=usable_in,
+            plan_age=plan_age, usable_in=usable_in, proxy=proxy,
         )
         return list_view.to_ansi(header)
     suffix = f" {muted(f'[{tag}]')}" if tag else ""
@@ -571,6 +571,8 @@ def account_heading(
     markers = ""
     if active:
         markers += f" {bold_accent('(active)')}"
+    if proxy:
+        markers += f" {bold_accent('(proxy)')}"
     if disabled:
         markers += f" {muted('(disabled)')}"
     markers += _plan_marker(plan, now)

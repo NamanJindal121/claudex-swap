@@ -18,4 +18,5 @@ def codex_home() -> Path:
 
 
 def configured() -> bool:
-    return (codex_home() / ".cswap" / "accounts.json").is_file()
+    root = codex_home() / ".cswap"
+    return (root / "accounts.json").is_file() or (root / "proxy.json").is_file()
