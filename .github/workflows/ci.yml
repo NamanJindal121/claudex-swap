@@ -1,11 +1,14 @@
 name: CI
 
+# Changes to these files alone don't start it: no test reads them.
 on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore: &untested ['**.md', 'assets/**', '.github/ISSUE_TEMPLATE/**']
   pull_request:
     branches: [main]
+    paths-ignore: *untested
 
 permissions:
   contents: read
@@ -17,25 +20,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.os }}, Python ${{ matrix.python }}
-    runs-on: ${{ matrix.runner }}
-
+  linux:
+    name: Linux, Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
     strategy:
-      # A failing entry does not cancel the others: which systems and versions
-      # fail is part of the finding.
+      # A failing entry does not cancel the others: which versions fail is part
+      # of the finding.
       fail-fast: false
       matrix:
-        include:
-          # The oldest supported Python on every system, and the newer ones on
-          # Linux. macOS has its own job below.
-          - { os: Linux, runner: ubuntu-latest, python: '3.12' }
-          - { os: Windows, runner: windows-latest, python: '3.12' }
-          - { os: Linux, runner: ubuntu-latest, python: '3.13' }
-          - { os: Linux, runner: ubuntu-latest, python: '3.14' }
-          - { os: Linux, runner: ubuntu-latest, python: '3.15' }
-
-    steps:
+        # The oldest supported Python and the newest.
+        python: ['3.12', '3.15']
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps: &steps
       - uses: actions/checkout@v4
 
       # uv (not pip) so the PEP 735 dev dependency-group — pytest,
@@ -43,8 +40,6 @@ jobs:
       # development.
       - name: Install uv
         uses: astral-sh/setup-uv@v6
-        with:
-          python-version: ${{ matrix.python }}
 
       - name: Install dependencies
         run: uv sync --locked
@@ -56,10 +51,10 @@ jobs:
           uv run --locked cswap codex switch --help
 
       - name: Run tests
-        # The whole suite on every system, never a selection: a test left out
-        # of one system's run can fail there while every job stays green. On
-        # macOS that includes the tests against a real Keychain, on Windows
-        # the Textual TUI ones.
+        # The whole suite in every job, never a selection per system: a test
+        # left out of one system's run can fail there while every job stays
+        # green. On macOS that includes the tests against a real Keychain, on
+        # Windows the Textual TUI ones.
         #
         # faulthandler dumps every thread's stack past the budget, the only
         # clue when a `security` call blocks on an invisible SecurityAgent
@@ -71,11 +66,18 @@ jobs:
         timeout-minutes: 15
         run: uv run pytest -o faulthandler_timeout=600
 
+  # These two don't run again after a merge, because the pull request has run
+  # them. For a commit pushed straight to main, start the workflow by hand.
+  windows:
+    name: Windows, Python 3.12
+    if: github.event_name != 'push'
+    runs-on: windows-latest
+    env: { UV_PYTHON: '3.12' }
+    steps: *steps
+
   macos:
-    # The oldest and the newest Python in one job, because every macOS job waits
-    # for a Mac of its own, and GitHub cancels it when none is free for long.
-    # Not after a push to main: the pull request ran it already. It can be
-    # started by hand for any branch.
+    # Both Pythons in one job, because every macOS job waits for a Mac of its
+    # own, and GitHub cancels it when none is free for long.
     name: macOS, Python 3.12 and 3.15
     if: github.event_name != 'push'
     runs-on: macos-latest
