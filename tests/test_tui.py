@@ -1637,31 +1637,42 @@ class TestDashboard:
         monkeypatch.setattr(auto, "activity", lambda: work)
         monkeypatch.setattr(auto, "_ASK_AGAIN_S", 0.02)
         ticks = []
+        # settle() skips engine workers, which run until the screen stops them.
+        dry_tick, published, finished = threading.Event(), threading.Event(), threading.Event()
+        run = auto.CodexAutoSwitch.run
 
         def tick(self):
             ticks.append(self.dry_run)
             self._waiting = True
-            if not self.dry_run:
+            if self.dry_run:
+                dry_tick.set()
+            else:
                 self._note("Waiting to switch to work.", to="x")
+                published.set()
+
+        def track_run(self):
+            run(self)
+            if not self.dry_run:
+                finished.set()
 
         monkeypatch.setattr(auto.CodexAutoSwitch, "tick", tick)
+        monkeypatch.setattr(auto.CodexAutoSwitch, "run", track_run)
         app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
         async with app.run_test(size=(100, 50)) as pilot:
             await settle(pilot)
             await pilot.press("g")
             await settle(pilot)
+            await wait_event(dry_tick, timeout=5)
             await pilot.press("o", "y")
             await settle(pilot)
             engine = app.screen.query_one("#codex-auto").engine
+            await wait_event(published, timeout=5)
             assert ticks == [True, False] and auto.notice()["to"] == "x"
             await pilot.press("escape")
             await settle(pilot)
-            deadline = time.time() + 5
-            while auto.notice() and time.time() < deadline:  # the engine's last act
-                await pilot.pause(0.01)
-            assert engine._stop.is_set() and auto.notice() is None
             work = None  # Codex is idle now
-            await pilot.pause(0.1)
+            await wait_event(finished, timeout=5)
+            assert engine._stop.is_set() and auto.notice() is None
             assert ticks == [True, False] and Login.read(store.home).uid == home.uid
 
     async def test_first_codex_login_is_added_from_the_menu(self, tmp_path, monkeypatch):
