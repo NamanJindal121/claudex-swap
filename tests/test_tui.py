@@ -1290,6 +1290,29 @@ class TestDashboard:
             assert isinstance(app.screen, OutputModal)
             assert app.busy is False
 
+    async def test_ctrl_c_ends_the_sign_in_and_not_the_dashboard(self, tmp_path, monkeypatch):
+        import contextlib
+        import signal
+
+        from claude_swap.tui.modals import OutputModal
+
+        def sign_in():
+            with pytest.raises(KeyboardInterrupt):
+                signal.raise_signal(signal.SIGINT)
+            print("cancelled")
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        fake.login_account = sign_in
+        app = make_app(fake)
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            handler = signal.getsignal(signal.SIGINT)
+            app._on_signin_confirm(True)
+            assert signal.getsignal(signal.SIGINT) is handler
+            await settle(pilot)
+            assert isinstance(app.screen, OutputModal)
+
     async def test_sign_in_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)

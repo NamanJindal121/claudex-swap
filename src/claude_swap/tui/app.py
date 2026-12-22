@@ -9,7 +9,9 @@ loop never touches file locks, keychain subprocesses, or the network.
 from __future__ import annotations
 
 import re
+import signal
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 
@@ -30,6 +32,16 @@ from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
 from claude_swap.tui.data import ActionResult, SnapshotSource, format_duration, run_action
 from claude_swap.tui.modals import AddTokenModal, ConfirmModal, OutputModal, TokenForm
 from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT, INFO
+
+
+@contextmanager
+def _ctrl_c_interrupts():
+    """Raise KeyboardInterrupt on Ctrl-C. asyncio's own handler ends the app instead."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 class CswapApp(App):
@@ -476,7 +488,7 @@ class CswapApp(App):
             self.notify("Another action is still running", severity="warning")
             return
         try:
-            with self.suspend():
+            with self.suspend(), _ctrl_c_interrupts():
                 result = run_action(self.switcher.login_account)
         except SuspendNotSupported:
             self.notify(
