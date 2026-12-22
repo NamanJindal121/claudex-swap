@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -25,6 +26,7 @@ from textual.worker import WorkerState
 from claude_swap import codex, printer
 from claude_swap.codex import daemon, views as codex_views
 from claude_swap.codex.store import Store
+from claude_swap.exceptions import SwitchError
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import load_settings, load_ui_settings, set_setting
@@ -402,10 +404,23 @@ class CswapApp(App):
 
         self._start_action(f"Switch to Codex account {number}", activate)
 
-    def do_switch(self, number: str) -> None:
-        self._start_action(
-            f"Switch to account {number}",
-            partial(self.switcher.switch_to, number, json_output=True),
+    def _start_on_account(self, label: str, acc: AccountSnapshot, action: Callable) -> None:
+        """Run ``action`` on the account the user chose, not on whichever one has
+        its slot by now: a swap or move elsewhere can put another account there."""
+        def run():
+            _, email, org_uuid = self.switcher.resolve_account(acc.number)
+            if (email, org_uuid) != (acc.email, acc.org_uuid):
+                raise SwitchError(
+                    f"Account {acc.number} is now {email}, not {acc.email}. Nothing was changed."
+                )
+            return action()
+
+        self._start_action(label, run)
+
+    def do_switch(self, acc: AccountSnapshot) -> None:
+        self._start_on_account(
+            f"Switch to account {acc.number}", acc,
+            partial(self.switcher.switch_to, acc.number, json_output=True),
         )
 
     def action_switch_best(self) -> None:
@@ -414,20 +429,13 @@ class CswapApp(App):
             partial(self.switcher.switch, strategy="best", json_output=True),
         )
 
-    def do_toggle_disabled(self, number: str) -> None:
-        """Hold the account out of auto-rotation, or return it — reads its
-        current state from the live snapshot to pick the direction."""
-        snap = self.snapshot
-        acc = next(
-            (a for a in (snap.accounts if snap else ()) if a.number == number), None
-        )
-        if acc is None:
-            return
+    def do_toggle_disabled(self, acc: AccountSnapshot) -> None:
+        """Hold the account out of auto-rotation, or return it."""
         target = not acc.disabled
         verb = "Disable" if target else "Enable"
-        self._start_action(
-            self.name_claude(f"{verb} account {number}"),
-            partial(self.switcher.set_account_disabled, number, target),
+        self._start_on_account(
+            self.name_claude(f"{verb} account {acc.number}"), acc,
+            partial(self.switcher.set_account_disabled, acc.number, target),
         )
 
     def do_toggle_disabled_codex(self, uid: str) -> None:
@@ -463,24 +471,25 @@ class CswapApp(App):
             lambda confirmed: self._start_action(label, remove) if confirmed else None,
         )
 
-    def confirm_remove(self, number: str, email: str) -> None:
-        desktop_note = self.switcher.desktop_removal_note(number)
+    def confirm_remove(self, acc: AccountSnapshot) -> None:
+        note = self.switcher.removal_note(acc.number)
         self.push_screen(
             ConfirmModal(
-                self.name_claude(f"Remove account {number} ({email})?\n\n")
-                + "Its stored credentials and config backup are deleted."
-                + (f"\n\n{desktop_note}" if desktop_note else ""),
+                self.name_claude(f"Remove account {acc.number} ({acc.email})?\n\n")
+                + "Its stored credentials and config backup are deleted, but access "
+                "is not revoked."
+                + (f"\n\n{note}" if note else ""),
                 title=self.name_claude("Remove account"),
                 yes_label="Remove",
             ),
-            partial(self._on_remove_confirm, number),
+            partial(self._on_remove_confirm, acc),
         )
 
-    def _on_remove_confirm(self, number: str, confirmed: bool | None) -> None:
+    def _on_remove_confirm(self, acc: AccountSnapshot, confirmed: bool | None) -> None:
         if confirmed:
-            self._start_action(
-                self.name_claude(f"Remove account {number}"),
-                partial(self.switcher.remove_account, number, assume_yes=True),
+            self._start_on_account(
+                self.name_claude(f"Remove account {acc.number}"), acc,
+                partial(self.switcher.remove_account, acc.number, assume_yes=True),
             )
 
     def action_add_current(self) -> None:

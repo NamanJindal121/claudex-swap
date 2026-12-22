@@ -86,6 +86,8 @@ class DashboardScreen(Screen):
         # Stack of (title, what lists its entries); depth 1 = root menu.
         self._menu_stack: list[tuple[str, Callable[[], MenuEntries]]] = []
         self._menu_lock = asyncio.Lock()
+        # The accounts the drawn menu names, by number: what its rows act on.
+        self._listed: dict[str, AccountSnapshot] = {}
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(id="accounts-panel")
@@ -178,10 +180,12 @@ class DashboardScreen(Screen):
         return [*claude, *codex, _BACK]
 
     def _add_entries(self) -> MenuEntries:
+        snap = self.app.snapshot
+        saved = "  (already saved, refreshes the copy)" if snap and snap.active_number else ""
         return self._by_service(
             [
                 ("Sign in to another account…", "add-signin"),
-                ("From current Claude Code login", "add-login"),
+                (f"From current Claude Code login{saved}", "add-login"),
                 ("From a setup-token / API key…", "add-token"),
             ],
             [
@@ -200,11 +204,12 @@ class DashboardScreen(Screen):
             return f"{acc.number}  {who}" + (f"  [{acc.display_tag}]" if tag else "") + label(acc)
 
         snap = self.app.snapshot
+        accounts = snap.accounts if snap else ()
         rows = (self.app.codex_view or {}).get("accounts", [])
         cards = [codex_views.card(row) for row in rows]
         return self._by_service(
             [(name(acc, self.app.tag_shown(acc)), f"{action}:{acc.number}")
-             for acc in (snap.accounts if snap else ())],
+             for acc in accounts],
             [(name(acc, self.app.codex_tag_shown(acc)), f"{action}:codex:{row['uid']}")
              for acc, row in zip(cards, rows)],
         )
@@ -242,6 +247,8 @@ class DashboardScreen(Screen):
         """Draw the open menu. The cursor stays on ``keep``, or goes to the way
         back if that entry changed, so Enter never acts on another account."""
         entries = self._menu_stack[-1][1]()
+        snap = self.app.snapshot
+        self._listed = {acc.number: acc for acc in (snap.accounts if snap else ())}
         crumb = " › ".join(title for title, _ in self._menu_stack)
         self.query_one("#menu-title", Static).update(crumb)
         menu = self.query_one("#menu", ListView)
@@ -289,13 +296,7 @@ class DashboardScreen(Screen):
         elif action_id.startswith("remove:codex:"):
             app.confirm_remove_codex(action_id.removeprefix("remove:codex:"))
         elif action_id.startswith("remove:"):
-            number = action_id.split(":", 1)[1]
-            snap = app.snapshot
-            email = next(
-                (a.email for a in (snap.accounts if snap else ()) if a.number == number),
-                "?",
-            )
-            app.confirm_remove(number, email)
+            app.confirm_remove(self._listed[action_id.split(":", 1)[1]])
         elif action_id == "theme-menu":
             await self._push_menu("theme", self._theme_entries)
         elif action_id.startswith("theme:"):
@@ -309,8 +310,7 @@ class DashboardScreen(Screen):
             app.do_toggle_disabled_codex(action_id.removeprefix("disable:codex:"))
             await self._pop_menu()
         elif action_id.startswith("disable:"):
-            number = action_id.split(":", 1)[1]
-            app.do_toggle_disabled(number)
+            app.do_toggle_disabled(self._listed[action_id.split(":", 1)[1]])
             await self._pop_menu()
         else:
             actions[action_id]()
@@ -475,7 +475,7 @@ class SwitchScreen(AccountListScreen):
         if isinstance(item, CodexItem):
             self.app.do_switch_codex(item.number, item.uid)
         elif isinstance(item, AccountItem):
-            self.app.do_switch(item.number)
+            self.app.do_switch(item.acc)
         else:
             return
         if not item.active:
@@ -568,7 +568,7 @@ class WatchScreen(AccountListScreen):
         if isinstance(item, CodexItem):
             self.app.do_switch_codex(item.number, item.uid)
         elif isinstance(item, AccountItem):
-            self.app.do_switch(item.number)
+            self.app.do_switch(item.acc)
         else:
             return
         if not item.active:

@@ -562,17 +562,17 @@ class ServiceHeading(ListItem):
 
 
 class AccountItem(ListItem):
-    """ListView row wrapping an :class:`AccountCard`; remembers its slot."""
+    """ListView row wrapping an :class:`AccountCard`; remembers its account."""
 
     def __init__(self, acc: AccountSnapshot) -> None:
         super().__init__(AccountCard(acc))
         self.number = acc.number
-        self.email = acc.email
+        self.acc = acc
         self.active = acc.is_active
 
     def set_account(self, acc: AccountSnapshot) -> None:
         self.number = acc.number
-        self.email = acc.email
+        self.acc = acc
         self.active = acc.is_active
         self.query_one(AccountCard).set_account(acc)
 

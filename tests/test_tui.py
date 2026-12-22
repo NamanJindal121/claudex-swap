@@ -123,13 +123,13 @@ class FakeSwitcher:
         self.calls: list[tuple] = []
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
-        self.desktop_notes: dict[str, str] = {}
+        self.removal_notes: dict[str, str] = {}
         self.session_pids: dict[str, list[int]] = {}
 
     # -- surface the TUI consumes ------------------------------------------
 
-    def desktop_removal_note(self, account_num: str) -> str | None:
-        return self.desktop_notes.get(str(account_num))
+    def removal_note(self, account_num: str) -> str | None:
+        return self.removal_notes.get(str(account_num))
 
     def refresh_subscription_plans(self) -> None:
         self.plan_refreshes += 1
@@ -144,6 +144,10 @@ class FakeSwitcher:
 
     def current_account_number(self) -> str | None:
         return self.active
+
+    def resolve_account(self, identifier: str) -> tuple[str, str, str]:
+        acc = next(a for a in self._accounts if a.number == identifier)
+        return acc.number, acc.email, acc.org_uuid
 
     def live_session_pids_for(self, account_num: str, email: str) -> list[int]:
         return self.session_pids.get(account_num, [])
@@ -1357,11 +1361,46 @@ class TestDashboard:
             await settle(pilot)
             assert ("remove", "2", True) in fake.calls
 
+    @pytest.mark.parametrize("menu", ["switch", "disable", "remove"])
+    async def test_account_that_left_its_slot_is_not_replaced_by_another(self, tmp_path, menu):
+        """`cswap swap` in another terminal, after the dashboard drew its list."""
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2), make_account(3)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            if menu == "switch":
+                await pilot.press("s")
+            else:
+                await menu_select(pilot, f"{menu}-menu")
+            first, second, third = fake._accounts
+            fake._accounts = [first, dataclasses.replace(third, number="2"),
+                              dataclasses.replace(second, number="3")]
+            if menu == "switch":
+                rows = app.screen.query_one("#accounts")
+                rows.index = next(
+                    i for i, row in enumerate(rows.children) if getattr(row, "number", "") == "2"
+                )
+                await pilot.press("enter")
+            else:
+                app.request_refresh()  # the open menu still names the account that left
+                await settle(pilot)
+                await menu_select(pilot, f"{menu}:2")
+            if menu == "remove":
+                await pilot.press("y")
+            await settle(pilot)
+            assert fake.calls == []
+            from claude_swap.tui.modals import OutputModal
+
+            assert isinstance(app.screen, OutputModal)
+            assert "Account 2 is now user3@example.com, not user2@example.com" in app.screen._output
+
     async def test_remove_confirmation_names_the_desktop_folder(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
         )
-        fake.desktop_notes["2"] = "Its Claude Desktop folder (3 MB) is deleted too."
+        fake.removal_notes["2"] = "Its Claude Desktop folder (3 MB) is deleted too."
         app = make_app(fake)
         seen: list[str] = []
         pushed = app.push_screen
@@ -1373,9 +1412,9 @@ class TestDashboard:
         app.push_screen = push
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            app.confirm_remove("2", "two@example.com")
+            app.confirm_remove(make_account(2))
             await settle(pilot)
-            app.confirm_remove("1", "one@example.com")
+            app.confirm_remove(make_account(1))
             await settle(pilot)
         asked = [m for m in seen if "Remove account" in m]
         assert "Its Claude Desktop folder (3 MB) is deleted too." in asked[0]
@@ -1402,7 +1441,7 @@ class TestDashboard:
             assert body.startswith(f"Remove {name} 2 (user2@example.com)?")
             await pilot.press("escape")
             for number in "12":
-                app.do_switch(number)
+                app.do_switch(make_account(number))
                 await settle(pilot)
             service = "Claude · " if codex else ""
             assert [message for message, _ in toasts(app)] == [
@@ -1508,6 +1547,15 @@ class TestDashboard:
             await pilot.press("y")
             await settle(pilot)
             assert any(says in str(item.render()) for item in app.screen.query(Static))
+
+    @pytest.mark.parametrize("saved", [True, False])
+    async def test_add_menu_says_when_the_current_login_is_saved(self, tmp_path, saved):
+        app = make_app(FakeSwitcher([make_account(1, active=saved)], tmp_path))
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            text = " ".join(str(w.render()) for w in app.screen.query("#menu Static"))
+            assert ("already saved, refreshes the copy" in text) == saved
 
     @pytest.mark.parametrize("others, reason", [
         ([], "in use, and the only account"),
