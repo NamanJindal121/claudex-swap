@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import os
 import sys
 import threading
 import time
@@ -20,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
-from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
@@ -123,6 +124,7 @@ class FakeSwitcher:
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
         self.removal_notes: dict[str, str] = {}
+        self.session_pids: dict[str, list[int]] = {}
 
     # -- surface the TUI consumes ------------------------------------------
 
@@ -143,11 +145,24 @@ class FakeSwitcher:
     def current_account_number(self) -> str | None:
         return self.active
 
+    def resolve_account(self, identifier: str) -> tuple[str, str, str]:
+        acc = next(a for a in self._accounts if a.number == identifier)
+        return acc.number, acc.email, acc.org_uuid
+
+    def live_session_pids_for(self, account_num: str, email: str) -> list[int]:
+        return self.session_pids.get(account_num, [])
+
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False
     ) -> dict:
         self.calls.append(("switch_to", str(identifier)))
         old = self.active
+        if str(identifier) == old:
+            return {
+                "switched": False,
+                "reason": "already-active",
+                "to": {"number": int(old), "email": f"user{old}@example.com"},
+            }
         self.active = str(identifier)
         self._accounts = [
             dataclasses.replace(a, is_active=(a.number == self.active))
@@ -256,6 +271,24 @@ def make_app(fake: FakeSwitcher):
     return CswapApp(fake)
 
 
+def codex_logins():
+    """Two saved Codex logins: "work" in slot 1, and "home", the one in use."""
+    from claude_swap.codex.store import Store
+
+    store = Store()
+    store.home.mkdir(exist_ok=True)
+    live = store.home / "auth.json"
+    live.write_text(json.dumps({"OPENAI_API_KEY": "work"}))
+    work = store.add("work")
+    (store.profile(work.uid) / "auth.json").write_text(live.read_text())
+    live.write_text(json.dumps({"OPENAI_API_KEY": "home"}))
+    return store, work, store.add("home")
+
+
+def toasts(app) -> list[tuple[str, str]]:
+    return [(note.message, note.severity) for note in app._notifications]
+
+
 async def settle(pilot) -> None:
     """Let thread workers finish and their UI updates apply.
 
@@ -278,12 +311,10 @@ async def menu_select(pilot, action_id: str) -> None:
     """Drive the dashboard menu: highlight the entry by id, press Enter."""
     from textual.widgets import ListView
 
-    from claude_swap.tui.widgets import MenuItem
-
     menu = pilot.app.screen.query_one("#menu", ListView)
-    items = list(menu.query(MenuItem))
     menu.index = next(
-        i for i, item in enumerate(items) if item.action_id == action_id
+        i for i, item in enumerate(menu.children)
+        if getattr(item, "action_id", None) == action_id
     )
     await pilot.pause()
     await pilot.press("enter")
@@ -902,8 +933,9 @@ class TestDashboard:
             assert "5h 92%" in mini_part
             assert "7d" not in mini_part
 
-    async def test_menu_is_default_navigation_and_nests(self, tmp_path):
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+    async def test_menu_is_default_navigation_and_nests(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: None)  # Codex is not installed
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
@@ -1038,7 +1070,7 @@ class TestDashboard:
             assert ids[0] == "switch"
 
     async def test_vim_keys_move_menu_cursor(self, tmp_path):
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
@@ -1056,7 +1088,9 @@ class TestDashboard:
         from textual.widgets import ListView
 
         from claude_swap.codex.store import Store
-        from claude_swap.tui.widgets import AccountCard, AccountItem, AccountsPanel, CodexItem
+        from claude_swap.tui.widgets import (
+            AccountCard, AccountItem, AccountsPanel, CodexItem, ServiceHeading,
+        )
         from claude_swap.usage_bars import BAR_FILLED
 
         monkeypatch.setattr("claude_swap.codex.views.fetch_usage", lambda _: {
@@ -1065,10 +1099,7 @@ class TestDashboard:
                 {"usedPercent": 65, "seconds": 604800, "resetAt": None},
             ],
         })
-        store = Store()
-        store.home.mkdir(exist_ok=True)
-        (store.home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "dummy"}))
-        account = store.add("work")
+        _, account, _ = codex_logins()
         selected = []
 
         def switch(self, number, *, expected):
@@ -1077,7 +1108,7 @@ class TestDashboard:
 
         monkeypatch.setattr(Store, "switch", switch)
         monkeypatch.setattr("claude_swap.codex.daemon.running", lambda: False)
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        fake = FakeSwitcher([make_account(1), make_account(2, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
@@ -1088,12 +1119,17 @@ class TestDashboard:
                 await pilot.press("w")
             await pilot.press("s")
             await pilot.pause()
-            items = app.screen.query_one("#accounts", ListView).children
-            assert [type(item) for item in items] == [AccountItem, CodexItem]
-            card = items[1].query_one(AccountCard).render().plain
-            assert "[Codex]" in card and BAR_FILLED in card
-            assert "32%" in card and "65%" in card
-            await pilot.press("down", "enter")
+            listview = app.screen.query_one("#accounts", ListView)
+            items = listview.children
+            assert [type(item) for item in items] == [
+                ServiceHeading, AccountItem, AccountItem, ServiceHeading, CodexItem, CodexItem,
+            ]
+            card = items[4].query_one(AccountCard).render().plain
+            assert BAR_FILLED in card and "32%" in card and "65%" in card
+            assert listview.index == 1  # not the active account; 0 is the heading
+            await pilot.press("up")
+            assert listview.index == 1
+            await pilot.press("down", "down", "enter")
             await settle(pilot)
             assert selected == [("1", account.uid)]
             assert not fake.calls
@@ -1101,13 +1137,9 @@ class TestDashboard:
     @pytest.mark.parametrize("answer", ["y", "n"])
     async def test_codex_restart_confirmation(self, tmp_path, monkeypatch, answer):
         from claude_swap.codex import daemon
-        from claude_swap.codex.store import Store
         from claude_swap.tui.modals import ConfirmModal
 
-        store = Store()
-        store.home.mkdir(exist_ok=True)
-        (store.home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "dummy"}))
-        account = store.add("work")
+        _, account, _ = codex_logins()
         restarted = []
         monkeypatch.setattr(daemon, "running", lambda: True)
         monkeypatch.setattr(daemon, "restart", restarted.append)
@@ -1115,7 +1147,7 @@ class TestDashboard:
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
-            await pilot.press("s", "down", "enter")
+            await pilot.press("s", "enter")
             await settle(pilot)
             assert isinstance(app.screen, ConfirmModal)
             assert not restarted
@@ -1123,6 +1155,70 @@ class TestDashboard:
             await settle(pilot)
             assert restarted == ([account.uid] if answer == "y" else [])
             assert not fake.calls
+
+    @pytest.mark.parametrize("running, stale, asks", [
+        (False, True, False), (True, False, False), (True, True, True),
+    ])
+    async def test_picking_the_codex_account_in_use(self, tmp_path, monkeypatch, running, stale, asks):
+        from claude_swap.codex import daemon
+        from claude_swap.tui.dashboard import SwitchScreen
+        from claude_swap.tui.modals import ConfirmModal
+
+        store, _, _ = codex_logins()
+        before = (store.home / "auth.json").read_bytes()
+        monkeypatch.setattr(daemon, "running", lambda: running)
+        monkeypatch.setattr(daemon, "may_be_stale", lambda: stale)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("s", "down", "enter")
+            await settle(pilot)
+            assert (store.home / "auth.json").read_bytes() == before
+            if asks:
+                assert isinstance(app.screen, ConfirmModal)
+            else:
+                assert isinstance(app.screen, SwitchScreen)
+                assert toasts(app) == [("Already using Codex · home", "warning")]
+
+    async def test_switch_greyed_out_without_another_account(self, tmp_path):
+        from textual.widgets import ListView, Static
+
+        codex_logins()[0].edit("work", "remove")
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            menu = app.screen.query_one("#menu", ListView)
+            switch = menu.children[0]
+            assert switch.disabled and "no other account" in str(switch.query_one(Static).render())
+            assert menu.index == 1 and "s" not in app.screen.active_bindings
+            await pilot.press("up")
+            assert menu.index == 1
+            fake._accounts.append(make_account(2))
+            app.request_refresh()
+            await settle(pilot)
+            assert not switch.disabled and "s" in app.screen.active_bindings
+            await pilot.press("up")
+            assert menu.index == 0
+
+    async def test_best_pick_is_for_claude(self, tmp_path):
+        codex_logins()
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("s")
+            await pilot.pause()
+            assert "b" not in app.screen.active_bindings
+            fake._accounts.append(make_account(2))
+            app.request_refresh()
+            await settle(pilot)
+            assert app.screen.active_bindings["b"].binding.description == "Best Claude pick"
+            app._apply_codex(None)
+            assert app.screen.active_bindings["b"].binding.description == "Best pick"
+            await pilot.press("b")
+            await settle(pilot)
+            assert fake.calls == [("switch", "best")]
 
     async def test_s_opens_switch_screen_and_enter_switches(self, tmp_path):
         fake = FakeSwitcher(
@@ -1142,7 +1238,11 @@ class TestDashboard:
             listview = app.screen.query_one("#accounts", ListView)
             items = list(listview.query(AccountItem))
             assert [item.number for item in items] == ["1", "2"]
-            assert listview.index == 0  # starts on the active account
+            assert listview.index == 1  # starts on the account to switch to
+            await pilot.press("up", "enter")  # the active one: nothing to do
+            await settle(pilot)
+            assert isinstance(app.screen, SwitchScreen)
+            assert toasts(app) == [("Already using user1@example.com", "warning")]
             await pilot.press("down", "enter")
             await settle(pilot)
             assert ("switch_to", "2") in fake.calls
@@ -1198,6 +1298,29 @@ class TestDashboard:
             assert isinstance(app.screen, OutputModal)
             assert app.busy is False
 
+    async def test_ctrl_c_ends_the_sign_in_and_not_the_dashboard(self, tmp_path, monkeypatch):
+        import contextlib
+        import signal
+
+        from claude_swap.tui.modals import OutputModal
+
+        def sign_in():
+            with pytest.raises(KeyboardInterrupt):
+                signal.raise_signal(signal.SIGINT)
+            print("cancelled")
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        fake.login_account = sign_in
+        app = make_app(fake)
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            handler = signal.getsignal(signal.SIGINT)
+            app._on_signin_confirm(True)
+            assert signal.getsignal(signal.SIGINT) is handler
+            await settle(pilot)
+            assert isinstance(app.screen, OutputModal)
+
     async def test_sign_in_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
@@ -1238,6 +1361,41 @@ class TestDashboard:
             await settle(pilot)
             assert ("remove", "2", True) in fake.calls
 
+    @pytest.mark.parametrize("menu", ["switch", "disable", "remove"])
+    async def test_account_that_left_its_slot_is_not_replaced_by_another(self, tmp_path, menu):
+        """`cswap swap` in another terminal, after the dashboard drew its list."""
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2), make_account(3)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            if menu == "switch":
+                await pilot.press("s")
+            else:
+                await menu_select(pilot, f"{menu}-menu")
+            first, second, third = fake._accounts
+            fake._accounts = [first, dataclasses.replace(third, number="2"),
+                              dataclasses.replace(second, number="3")]
+            if menu == "switch":
+                rows = app.screen.query_one("#accounts")
+                rows.index = next(
+                    i for i, row in enumerate(rows.children) if getattr(row, "number", "") == "2"
+                )
+                await pilot.press("enter")
+            else:
+                app.request_refresh()  # the open menu still names the account that left
+                await settle(pilot)
+                await menu_select(pilot, f"{menu}:2")
+            if menu == "remove":
+                await pilot.press("y")
+            await settle(pilot)
+            assert fake.calls == []
+            from claude_swap.tui.modals import OutputModal
+
+            assert isinstance(app.screen, OutputModal)
+            assert "Account 2 is now user3@example.com, not user2@example.com" in app.screen._output
+
     async def test_remove_confirmation_names_the_desktop_folder(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -1254,13 +1412,141 @@ class TestDashboard:
         app.push_screen = push
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            app.confirm_remove("2", "two@example.com")
+            app.confirm_remove(make_account(2))
             await settle(pilot)
-            app.confirm_remove("1", "one@example.com")
+            app.confirm_remove(make_account(1))
             await settle(pilot)
         asked = [m for m in seen if "Remove account" in m]
         assert "Its Claude Desktop folder (3 MB) is deleted too." in asked[0]
         assert "Claude Desktop" not in asked[1]
+
+    @pytest.mark.parametrize("codex", [False, True])
+    async def test_claude_actions_say_so_next_to_codex(self, tmp_path, codex):
+        from textual.widgets import Label, ListView, Static
+
+        if codex:
+            codex_logins()
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path)
+        app = make_app(fake)
+        name = "Claude account" if codex else "account"
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            menu = app.screen.query_one("#menu", ListView)
+            labels = [str(item.query_one(Static).render()) for item in menu.children]
+            assert ("Claude auto-switch view" if codex else "Auto-switch view") in labels
+            await menu_select(pilot, "remove-menu")
+            await menu_select(pilot, "remove:2")
+            assert str(app.screen.query_one(".modal-title", Label).render()) == f"Remove {name}"
+            body = str(app.screen.query_one(".modal-body", Static).render())
+            assert body.startswith(f"Remove {name} 2 (user2@example.com)?")
+            await pilot.press("escape")
+            for number in "12":
+                app.do_switch(make_account(number))
+                await settle(pilot)
+            service = "Claude · " if codex else ""
+            assert [message for message, _ in toasts(app)] == [
+                f"Already using {service}user1@example.com",
+                f"Switched to {service}user2@example.com",
+            ]
+
+    async def test_codex_accounts_are_removed_and_disabled_from_the_menu(self, tmp_path):
+        from textual.widgets import ListView, Static
+
+        store, work, home = codex_logins()
+        login = store.home / "auth.json"
+        before = login.read_bytes()
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+
+        def saved():
+            with store.locked():
+                return {a.alias: a.disabled for a in store.accounts}
+
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            for disabled in (True, False):
+                await menu_select(pilot, "disable-menu")
+                await menu_select(pilot, f"disable:codex:{work.uid}")
+                await settle(pilot)
+                assert saved() == {"work": disabled, "home": False}
+            await menu_select(pilot, "remove-menu")
+            menu = app.screen.query_one("#menu", ListView)
+            rows = [(str(i.query_one(Static).render()), i.disabled) for i in menu.children]
+            assert rows == [
+                ("Claude Code", True), ("1  user1@example.com  in use, and the only account", True),
+                ("Codex", True), ("1  work (API key)", False),
+                ("2  home (API key)  in use, switch to another first", True), ("← back", False),
+            ]
+            # A session `cswap codex run` started holds the login until it ends.
+            running = store.profile(work.uid) / "run.pid"
+            running.write_text(str(os.getpid()))
+            app.request_refresh()
+            await settle(pilot)
+            assert "close it first" in str(menu.children[3].query_one(Static).render())
+            assert menu.children[3].disabled
+            running.unlink()
+            app.request_refresh()
+            await settle(pilot)
+            await menu_select(pilot, f"remove:codex:{work.uid}")
+            await pilot.press("y")
+            await settle(pilot)
+            assert saved() == {"home": False}
+            assert "no longer listed" in str(menu.children[3].query_one(Static).render())
+            assert login.read_bytes() == before
+        assert fake.calls == []
+
+    async def test_first_codex_login_is_added_from_the_menu(self, tmp_path, monkeypatch):
+        from claude_swap.codex.store import Store
+
+        store = Store()
+        store.home.mkdir(exist_ok=True)
+        (store.home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "home"}))
+        monkeypatch.setattr("shutil.which", lambda name: name)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-codex-login")
+            await pilot.press("y")
+            await settle(pilot)
+            assert [row["active"] for row in app.codex_view["accounts"]] == [True]
+
+    @pytest.mark.parametrize("error, says", [
+        (None, "Saved Codex Account-3 (new)"), (KeyboardInterrupt, "Nothing was changed"),
+        (FileNotFoundError, "Check that it is installed"),
+    ])
+    async def test_codex_sign_in_hands_over_the_terminal(self, tmp_path, monkeypatch, error, says):
+        import contextlib
+
+        from textual.widgets import Static
+
+        from claude_swap.codex.store import Account, Store
+
+        codex_logins()
+        suspended = []
+
+        @contextlib.contextmanager
+        def suspend():
+            suspended.append(True)
+            yield
+            suspended.pop()
+
+        def login(self, *args):
+            assert suspended
+            if error:
+                raise error
+            return Account(3, "0" * 64, "", "", alias="new")
+
+        monkeypatch.setattr(Store, "login", login)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        monkeypatch.setattr(app, "suspend", suspend)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-codex-signin")
+            await pilot.press("y")
+            await settle(pilot)
+            assert any(says in str(item.render()) for item in app.screen.query(Static))
 
     @pytest.mark.parametrize("saved", [True, False])
     async def test_add_menu_says_when_the_current_login_is_saved(self, tmp_path, saved):
@@ -1271,6 +1557,90 @@ class TestDashboard:
             text = " ".join(str(w.render()) for w in app.screen.query("#menu Static"))
             assert ("already saved, refreshes the copy" in text) == saved
 
+    @pytest.mark.parametrize("others, reason", [
+        ([], "in use, and the only account"),
+        ([make_account(2)], "in use, switch to another first"),
+        ([make_account(2, disabled=True)], "in use, switch to another first"),
+        ([make_account(2, switchable=False),
+          make_account(3, entry=UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED))],
+         "in use, and no other account is signed in"),
+    ])
+    async def test_remove_menu_says_why_the_account_in_use_stays(self, tmp_path, others, reason):
+        fake = FakeSwitcher([make_account(1, active=True), *others], tmp_path)
+        fake.session_pids["2"] = [os.getpid()]
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+            rows = list(app.screen.query("#menu MenuItem"))
+            assert rows[0].disabled and reason in str(rows[0].query_one("Static").render())
+            if others:
+                assert rows[1].disabled
+                assert "open in `cswap run`, close it first" in str(rows[1].query_one("Static").render())
+
+    async def test_codex_remove_menu_says_why_the_account_in_use_stays(self, tmp_path):
+        from claude_swap.codex.refresh import NO_MATCH
+
+        store, work, home = codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+
+            def reason():
+                return app.screen._blocked(f"remove:codex:{home.uid}")
+
+            assert reason() == "in use, switch to another first"
+            app.codex_row(work.uid)["disabled"] = True
+            assert reason() == "in use, switch to another first"
+            app.codex_row(work.uid)["usage"] = {"state": "sign in again"}
+            assert reason() == "in use, and no other account is signed in"
+            app.codex_row(work.uid)["usage"] = {"state": "renewed login not saved", "note": NO_MATCH}
+            assert reason() == "in use, and no other account is signed in"
+            app.codex_row(work.uid)["usage"]["note"] = "cswap will try again"
+            assert reason() == "in use, switch to another first"
+            app.codex_view["accounts"].remove(app.codex_row(work.uid))
+            assert reason() == "in use, and the only account"
+
+    @pytest.mark.parametrize("menu", ["remove", "disable"])
+    async def test_open_menu_gains_accounts_that_load_later(self, tmp_path, menu):
+        from textual.widgets import ListView
+
+        _store, work, home = codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            app.snapshot = app.codex_view = None
+            await menu_select(pilot, f"{menu}-menu")
+            entries = app.screen.query_one("#menu", ListView)
+            assert [item.action_id for item in entries.query("MenuItem")] == ["back"]
+            app.request_refresh()
+            await settle(pilot)
+            assert [item.action_id for item in entries.query("MenuItem")] == [
+                f"{menu}:1", f"{menu}:2", f"{menu}:codex:{work.uid}", f"{menu}:codex:{home.uid}", "back",
+            ]
+            assert entries.highlighted_child.action_id == "back"
+
+    async def test_refresh_while_a_menu_is_drawn_keeps_the_codex_accounts(self, tmp_path, monkeypatch):
+        from textual.widgets import ListView
+
+        codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            entries = app.screen.query_one("#menu", ListView)
+            extend = entries.extend
+
+            def refresh_lands(items):
+                drawing = extend(items)
+                app._apply_codex({**app.codex_view, "warning": "newer"})
+                return drawing
+
+            monkeypatch.setattr(entries, "extend", refresh_lands)
+            await menu_select(pilot, "remove-menu")
+            assert app.codex_view["warning"] == "newer"
+            assert len(entries.query("MenuItem")) == 4
+
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -1279,7 +1649,7 @@ class TestDashboard:
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
             await menu_select(pilot, "remove-menu")
-            await menu_select(pilot, "remove:1")
+            await menu_select(pilot, "remove:2")
             await pilot.press("n")
             await settle(pilot)
             assert not any(call[0] == "remove" for call in fake.calls)
@@ -1437,6 +1807,37 @@ class TestWatchScreen:
             await settle(pilot)
             assert not any(call[0] == "switch_to" for call in fake_calls(app))
 
+    async def test_click_and_arrows_highlight_nothing_while_watching(self, tmp_path):
+        from textual.widgets import ListView
+
+        app = make_app(self._fake(tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await pilot.pause()
+            listview = app.screen.query_one("#accounts", ListView)
+            await pilot.click(listview.children[1])
+            await pilot.pause()
+            assert listview.index is None
+            await pilot.press("down")
+            await pilot.pause()
+            assert listview.index is None
+
+    async def test_switch_needs_another_account(self, tmp_path):
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await pilot.pause()
+            assert "s" not in app.screen.active_bindings
+            await pilot.press("s")
+            assert not app.screen._selecting
+            fake._accounts.append(make_account(2))
+            app.request_refresh()
+            await settle(pilot)
+            assert "s" in app.screen.active_bindings
+
     async def test_s_arms_selection_switch_stays_watching(self, tmp_path):
         fake = self._fake(tmp_path)
         app = make_app(fake)
@@ -1451,8 +1852,9 @@ class TestWatchScreen:
             from claude_swap.tui.dashboard import WatchScreen
 
             listview = app.screen.query_one("#accounts", ListView)
-            assert listview.index == 0  # cursor armed, on the active account
-            await pilot.press("down", "enter")
+            assert listview.index == 1  # cursor armed, on the account to switch to
+            assert "s" not in app.screen.active_bindings  # already choosing
+            await pilot.press("enter")
             await settle(pilot)
             assert ("switch_to", "2") in fake.calls
             assert isinstance(app.screen, WatchScreen)  # stayed watching

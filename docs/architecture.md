@@ -12,7 +12,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 
 ## Codex CLI
 
-`codex/store.py` manages Codex slots under `CODEX_HOME/.cswap` independently of the Claude switcher. `codex/auth.py` reads identity and storage settings; `codex/views.py` reads usage outside the account lock. The CLI and Textual app compose separate Claude and Codex views in that order. A Codex selection carries the provider and slot identity, never just a shared slot number. See [Codex accounts](codex.md).
+`codex/store.py` manages Codex slots under `CODEX_HOME/.cswap` independently of the Claude switcher. `codex/auth.py` reads identity and storage settings; `codex/refresh.py` renews an expired login; `codex/views.py` reads usage outside the account lock and keeps readings in a `UsageStore` of its own there; `codex/choose.py` picks the account for `switch --strategy` from them. The CLI and Textual app compose separate Claude and Codex views in that order. A Codex selection carries the provider and slot identity, never just a shared slot number. See [Codex accounts](codex.md).
 
 ## Modules
 
@@ -133,7 +133,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 ## Rules that hold everywhere
 
 - **Lock order.** cswap's lock, then Claude Code's credential lock, then its config lock. Never the other way round.
-- **No network under a lock.** A switch does only local I/O under its locks, and the usage store never holds its lock across a fetch. The single deliberate exception is the token refresh described above.
+- **No network under a lock.** A switch does only local I/O under its locks, and the usage store never holds its lock across a fetch. The deliberate exceptions are the token refresh described above and `Store.renew` for Codex, which holds that one login's write locks while it renews it.
 - **A used refresh token's successor is never dropped.** Once the refresh is posted, the new credential is persisted or stashed, whatever else fails.
 - **A live credential enters a slot only when it is known to belong there.** Writing another account's credential into a slot destroys that slot's only refresh token.
 - **The active slot is read from the live login.** `_active_slot` decides it. The account `.claude.json` names is only its fallback, because another program signed in to a different account can rewrite that name. Ask `current_account_number` instead of matching the config yourself. The answer is for display and for choosing: it never licenses a credential write.

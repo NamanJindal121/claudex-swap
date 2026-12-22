@@ -7,17 +7,20 @@ import os
 import subprocess
 import sys
 import time
+import types
 import urllib.error
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from claude_swap import cli
-from claude_swap.codex import CodexError, views
+from claude_swap.codex import CodexError, refresh, views
 from claude_swap.codex.auth import Login
 from claude_swap.codex.store import Store
 from claude_swap.exceptions import ClaudeSwitchError, LockError
+from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
 
 
@@ -243,22 +246,21 @@ def test_usage_windows_cache_and_secret_redaction(store, pair, monkeypatch):
         }}).encode())
 
     monkeypatch.setattr(views.urllib.request, "build_opener", lambda *_: Mock(open=open_request))
-    cache = {}
-    first = views.snapshot(cache=cache)
-    assert views.snapshot(cache=cache) == first
+    first = views.snapshot()
+    assert views.snapshot(reuse_s=60) == first
     assert len(calls) == 2
     assert {req.get_header("Chatgpt-account-id") for req in calls} == {"one", "two"}
-    rendered = views.text(first)
+    rendered = views.text(views.snapshot(reuse_s=60, internal=True))
     assert "├ 5h:" in rendered and "17%" in rendered
     assert "└ 7d:" in rendered and "31%" in rendered
     assert all(s not in json.dumps(first) + rendered for s in ("secret-refresh", "header.", pair[0].uid))
-    assert len(views.snapshot(status=True, cache=cache)["accounts"]) == 1
+    assert len(views.snapshot(status=True, reuse_s=60)["accounts"]) == 1
 
 
 @pytest.mark.parametrize("error", [OSError(), urllib.error.HTTPError("", 401, "", {}, None), ValueError()])
 def test_usage_error_retains_accounts(store, pair, monkeypatch, error):
     monkeypatch.setattr(views.urllib.request, "build_opener", Mock(side_effect=error))
-    result = views.snapshot()
+    result = views.snapshot(internal=True)
     assert len(result["accounts"]) == 2
     assert "usage unavailable" in views.text(result)
 
@@ -267,8 +269,539 @@ def test_expired_and_api_credentials_are_not_sent(store, monkeypatch):
     signin(monkeypatch, store, api(), "api")
     signin(monkeypatch, store, chat(expires=0), "old")
     monkeypatch.setattr(views.urllib.request, "build_opener", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(refresh, "open_no_redirect", Mock(side_effect=OSError))
     result = views.snapshot()
     assert [r["usage"]["state"] for r in result["accounts"]] == ["API key", "login expired"]
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """Grants each refresh token once and answers usage for any login it issued."""
+    seen = types.SimpleNamespace(grants=[], error=None, during=lambda: None,
+                                 checks=[], usage_error=None, usage_during=lambda: None, usage_extra={}, reply={})
+
+    def grant(request, timeout):
+        assert request.full_url == "https://auth.openai.com/oauth/token"
+        body = json.loads(request.data)
+        assert body["grant_type"] == "refresh_token" and body["client_id"]
+        seen.grants.append(body["refresh_token"])
+        seen.during()
+        if seen.error:
+            status, reply = seen.error
+            raise urllib.error.HTTPError("", status, "", {}, io.BytesIO(json.dumps(reply).encode()))
+        return io.BytesIO(json.dumps({
+            "access_token": jwt(exp=int(time.time()) + 900),
+            "refresh_token": body["refresh_token"] + "-next",
+        } | seen.reply).encode())
+
+    def usage(request, timeout):
+        seen.checks.append(request.get_header("Chatgpt-account-id"))
+        seen.usage_during()
+        if seen.usage_error:
+            raise seen.usage_error
+        return io.BytesIO(json.dumps({"plan_type": "plus", "rate_limit": {
+            "primary_window": {"used_percent": 5, "limit_window_seconds": 18000}},
+            **seen.usage_extra}).encode())
+
+    monkeypatch.setattr(refresh, "open_no_redirect", grant)
+    monkeypatch.setattr(views.urllib.request, "build_opener", lambda *_: Mock(open=usage))
+    return seen
+
+
+def states():
+    return [row["usage"]["state"] for row in views.snapshot()["accounts"]]
+
+
+def test_expired_saved_login_is_renewed_once_and_saved(store, pair, server):
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", refresh="idle", expires=0))
+    assert states() == ["ok", "ok"]
+    assert states() == ["ok", "ok"]
+    assert server.grants == ["idle"]
+    doc = json.loads(idle.read_bytes())
+    assert doc["tokens"]["refresh_token"] == "idle-next"
+    assert doc["future_field"] == [1, 2] and doc["last_refresh"] > "2026-11-05T00:00:00Z"
+    if os.name != "nt":
+        assert idle.stat().st_mode & 0o777 == 0o600
+    assert store.switch("office").uid == pair[1].uid
+
+
+def test_login_in_use_is_left_to_codex(store, pair, server, monkeypatch):
+    live = store.home / "auth.json"
+    assert states() == ["ok", "ok"]
+    live.write_bytes(expired := chat("one", expires=0))
+    later = time.time() + 240
+    monkeypatch.setattr("claude_swap.codex.store.time.time", lambda: later)
+    assert states() == ["login expired", "ok"]
+    for status in (False, True):
+        row = views.snapshot(status=status)["accounts"][0]
+        assert row["usage"] == {"state": "login expired", "note": "run codex to renew it"}
+        shown = views.text(views.snapshot(status=status, internal=True), status=status)
+        assert "last read 4m ago (login expired, run codex to renew it)" in shown and "5%" in shown
+        assert row["lastGoodUsage"]["windows"][0]["usedPercent"] == 5
+    assert live.read_bytes() == expired
+
+    # A switch between the check and the renewal puts a saved login in use.
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+    seen = Login.read(idle.parent)
+    store.switch("office")
+    assert Store().renew(seen) is None
+    assert not server.grants
+
+
+def test_renewal_blocks_a_switch_but_not_other_accounts(store, pair, server):
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+
+    def during():
+        with Store().locked():
+            pass
+        for action in (lambda: Store().switch("office"), lambda: Store().run("office", [])):
+            with pytest.raises(LockError):
+                action()
+
+    server.during = during
+    assert states() == ["ok", "ok"]
+
+
+@pytest.mark.parametrize("error, state, tries", [
+    ((400, {"error": "invalid_grant"}), "sign in again", 1),
+    ((401, {"error": {"code": "refresh_token_reused"}}), "sign in again", 1),
+    ((403, {"error": "invalid_grant"}), "sign in again", 1),
+    ((503, {}), "login expired", 2),
+    ((302, {"error": "invalid_grant"}), "login expired", 2),
+    ((429, {"error": "invalid_grant"}), "login expired", 2),
+    ((500, {"error": {"code": "refresh_token_reused"}}), "login expired", 2),
+])
+def test_failed_renewal_keeps_the_login(store, pair, server, monkeypatch, error, state, tries):
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+    before = idle.read_bytes()
+    server.error = error
+    assert states() == states() == ["ok", state]
+    assert len(server.grants) == 1  # no immediate retry
+    later = time.time() + 120
+    monkeypatch.setattr("claude_swap.codex.store.time.time", lambda: later)
+    assert states()[1] == state
+    assert len(server.grants) == tries and idle.read_bytes() == before
+    idle.write_bytes(chat("two", refresh="signed-in-again", expires=0))
+    server.error = None
+    assert states() == ["ok", "ok"]
+
+
+@pytest.fixture
+def unsaved(store, pair, server, monkeypatch):
+    """The second account's login was renewed, but its auth.json can't be replaced."""
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    write = atomic_write_bytes
+
+    def refuse(path, *args, **kwargs):
+        if Path(path) == profile / "auth.json":
+            raise PermissionError
+        write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("claude_swap.codex.store.atomic_write_bytes", refuse)
+        before = (profile / "auth.json").read_bytes()
+        for _ in range(2):
+            view = views.snapshot(internal=True)
+            assert view["accounts"][1]["usage"] == {
+                "state": "renewed login not saved", "note": "cswap will try again"}
+            assert "renewed login not saved, cswap will try again" in views.text(view)
+        assert (profile / "auth.json").read_bytes() == before
+        with pytest.raises(CodexError, match="not saved"):
+            store.switch("office")
+    kept = profile / "renewal.json"
+    assert "idle-next" in kept.read_text() and server.grants == ["idle"]
+    if os.name != "nt":
+        assert kept.stat().st_mode & 0o777 == 0o600
+    return profile
+
+
+def refresh_token(home):
+    return json.loads((home / "auth.json").read_bytes())["tokens"]["refresh_token"]
+
+
+@pytest.mark.parametrize("by", ["check", "switch", "run"])
+def test_unsaved_renewal_is_finished_by_the_next_use(store, unsaved, server, monkeypatch, by):
+    home = unsaved
+    if by == "check":
+        assert states() == ["ok", "ok"]
+    elif by == "switch":
+        store.switch("office")
+        home = store.home
+    else:
+        monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            store.run("office", [])
+    assert refresh_token(home) == "idle-next" and server.grants == ["idle"]
+    assert "idle-next" not in (unsaved / "renewal.json").read_text()
+
+
+def test_unsaved_renewal_is_not_put_off_by_a_recent_check(store, unsaved, server):
+    assert views.snapshot(reuse_s=60)["accounts"][1]["usage"]["state"] == "ok"
+    assert refresh_token(unsaved) == "idle-next"
+
+
+def test_unsaved_renewal_is_shown_over_old_numbers_without_asking(store, pair, server, monkeypatch):
+    assert states() == ["ok", "ok"]
+    seen = Login.read(store.profile(pair[1].uid))  # not expired: the server refused it
+    renewed = chat("two", refresh="renewed")
+    store._note_renewal(seen, renewed=renewed.decode())
+    asked = server.checks.count("two")
+    with monkeypatch.context() as patch:
+        patch.setattr("claude_swap.codex.store.atomic_write_bytes", Mock(side_effect=PermissionError))
+        rendered = views.text(views.snapshot(internal=True)).split("office")[1]
+        assert "renewed login not saved, cswap will try again" in rendered and "last seen 5% used" in rendered
+        assert views.snapshot()["accounts"][1]["lastGoodUsage"]
+    assert server.checks.count("two") == asked
+    assert states() == ["ok", "ok"] and refresh_token(store.profile(pair[1].uid)) == "renewed"
+
+
+def test_unsaved_renewal_never_replaces_a_newer_login(store, unsaved, server, monkeypatch):
+    (unsaved / "auth.json").write_bytes(chat("two", refresh="newer"))
+    assert states() == ["ok", "ok"]
+    assert refresh_token(unsaved) == "newer"
+    signin(monkeypatch, store, chat("two", refresh="signed-in-again"), target="office")
+    assert refresh_token(unsaved) == "signed-in-again"
+    assert not (unsaved / "renewal.json").exists()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_remove_deletes_an_unsaved_renewal(store, unsaved, monkeypatch, interrupted):
+    if interrupted:
+        with monkeypatch.context() as patch:
+            patch.setattr(Store, "_save", Mock(side_effect=KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                store.edit("office", "remove")
+        (unsaved / "renewal.json").write_text("{}")  # as if stopped a step earlier
+        with Store().locked():
+            pass
+    else:
+        store.edit("office", "remove")
+    assert not (unsaved / "auth.json").exists() and not (unsaved / "renewal.json").exists()
+
+
+@pytest.mark.parametrize("reply", [
+    {"id_token": jwt(sub="someone-else", email="other@example.test")},
+    {"access_token": "not\na token"},
+])
+def test_renewed_login_that_does_not_match_is_kept_aside(store, pair, server, monkeypatch, reply):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(expired := chat("two", refresh="idle", expires=0))
+    server.reply = reply
+    for _ in range(2):
+        assert views.snapshot()["accounts"][1]["usage"] == {
+            "state": "renewed login not saved",
+            "note": "it doesn't match this account, sign in again"}
+    with pytest.raises(CodexError, match="doesn't match this account"):
+        store.switch("office")
+    assert server.grants == ["idle"] and (profile / "auth.json").read_bytes() == expired
+    assert "idle-next" in (profile / "renewal.json").read_text()
+    signin(monkeypatch, store, chat("two"), target="office")
+    assert states() == ["ok", "ok"]
+
+
+def test_renewal_survives_when_only_the_copy_fails(store, pair, server, monkeypatch):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    note = Store._note_renewal
+
+    def fail_to_keep(self, login, **outcome):
+        if "renewed" in outcome:
+            raise OSError
+        note(self, login, **outcome)
+
+    monkeypatch.setattr(Store, "_note_renewal", fail_to_keep)
+    assert states() == ["ok", "ok"]
+    assert refresh_token(profile) == "idle-next"
+
+
+def test_renewal_reply_without_an_access_token_still_saves_the_rest(store, pair, server):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    server.reply = {"access_token": None}
+    assert states() == ["ok", "login expired"]
+    assert refresh_token(profile) == "idle-next"
+
+
+@pytest.mark.parametrize("case", ["running", "other issuer", "override"])
+def test_logins_left_to_codex(store, pair, server, monkeypatch, case):
+    profile = store.profile(pair[1].uid)
+    doc = json.loads(chat("two", expires=0))
+    if case == "running":
+        (profile / "run.pid").write_text(str(os.getpid()))
+    elif case == "other issuer":
+        doc["tokens"]["oauth_provenance"] = {"issuer": "https://login.example.test", "client_id": "x"}
+    else:
+        monkeypatch.setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "https://login.example.test")
+    (profile / "auth.json").write_text(json.dumps(doc))
+    assert states() == ["ok", "login expired"]
+    assert not server.grants
+
+
+def http_error(status, **headers):
+    return urllib.error.HTTPError("", status, "", headers, io.BytesIO())
+
+
+def later(monkeypatch, seconds):
+    now = time.time() + seconds
+    monkeypatch.setattr("claude_swap.codex.store.time.time", lambda: now)
+
+
+def test_failed_check_keeps_the_last_reading_and_waits(store, server, monkeypatch):
+    (store.home / "auth.json").write_bytes(chat(expires=int(time.time()) + 86400))
+    store.add()
+    assert states() == ["ok"]
+    later(monkeypatch, 600)
+    server.usage_error = http_error(429, **{"Retry-After": "120"})
+    for _ in range(2):  # the second pass is still waiting
+        view = views.snapshot(internal=True)
+        assert view["accounts"][0]["usage"] == {"state": "rate limited"}
+        rendered = views.text(view)
+        assert "last read 10m ago (http-429)" in rendered and "5%" in rendered and "Plus" in rendered
+    assert len(server.checks) == 2
+    server.usage_error = None
+    later(monkeypatch, 121)
+    assert states() == ["ok"] and len(server.checks) == 3
+    assert "last read" not in views.text(views.snapshot(internal=True))
+
+
+def test_json_adds_plan_age_and_failure(store, pair, server, monkeypatch):
+    base = {"number", "email", "alias", "workspace", "disabled", "label", "active", "usage"}
+    windows = [{"usedPercent": 5, "seconds": 18000, "resetAt": None}]
+    good = views.snapshot()["accounts"][1]
+    assert set(good) - base == {"plan", "usageFetchedAt", "usageAgeSeconds"}
+    assert good["usage"] == {"state": "ok", "windows": windows}
+    assert good["plan"] == {"label": "Plus", "tier": "plus", "fetchedAt": good["usageFetchedAt"]}
+    kept = {"plan", "lastGoodUsage", "lastGoodFetchedAt", "lastGoodAgeSeconds"}
+
+    later(monkeypatch, 600)
+    server.usage_error = TimeoutError()
+    failed = views.snapshot()["accounts"][1]
+    assert set(failed) - base == kept | {"usageError", "usageRetryAt"}
+    assert failed["usage"] == {"state": "unavailable"} and failed["usageError"] == "timeout"
+    assert failed["lastGoodUsage"] == {"windows": windows}
+    assert failed["lastGoodFetchedAt"] == good["usageFetchedAt"] < failed["usageRetryAt"]
+    assert 599 < failed["lastGoodAgeSeconds"] < 610
+
+    later(monkeypatch, 60)
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", expires=0))
+    server.error = 400, {"error": "invalid_grant"}
+    dead = views.snapshot()["accounts"][1]
+    assert set(dead) - base == kept and dead["usage"] == {"state": "sign in again"}
+
+
+def test_extra_limits_are_shown_like_per_model_limits(store, server, monkeypatch):
+    from claude_swap.tui.widgets import account_card_text, mini_account_text
+
+    (store.home / "auth.json").write_bytes(chat())
+    store.add()
+    reset = int(time.time()) + 6 * 86400
+    server.usage_extra = {"additional_rate_limits": [
+        {"limit_name": "codex_other", "metered_feature": "codex_other", "rate_limit": {
+            "primary_window": {"used_percent": 100, "limit_window_seconds": 1800, "reset_at": reset},
+            "secondary_window": {"used_percent": 88, "limit_window_seconds": 2592000, "reset_at": reset}}},
+        {"limit_name": "no windows", "metered_feature": "x", "rate_limit": None},
+        {"limit_name": "unreadable", "metered_feature": "y", "rate_limit": {"primary_window": 3}},
+    ]}
+    usage = views.snapshot()["accounts"][0]["usage"]
+    assert usage["windows"] == [{"usedPercent": 5, "seconds": 18000, "resetAt": None}]
+    assert usage["scoped"] == [
+        {"name": "codex_other", "usedPercent": 100, "seconds": 1800, "resetAt": reset},
+        {"name": "codex_other", "usedPercent": 88, "seconds": 2592000, "resetAt": reset}]
+    view = views.snapshot(internal=True)
+    acc = views.card(view["accounts"][0])
+    for rendered in (views.text(view), views.text(view, status=True), account_card_text(acc, 110).plain):
+        assert rendered.index("5h") < rendered.index("codex_other 30m") < rendered.index("codex_other 30d")
+        assert "(!)" in rendered and "88%" in rendered and "pace" not in rendered
+        assert "no windows" not in rendered and "unreadable" not in rendered
+    assert "codex_other 30m (!)" in mini_account_text(acc, time.time()).plain
+
+
+def test_dead_login_is_not_hidden_by_old_numbers(store, pair, server):
+    assert states() == ["ok", "ok"]
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+    server.error = 400, {"error": "invalid_grant"}
+    for _ in range(2):
+        rendered = views.text(views.snapshot(internal=True)).split("office")[1]
+        assert rendered.index("sign in again") < rendered.index("last seen 5% used")
+        assert "5h" not in rendered
+    assert server.checks.count("two") == 1 and len(server.grants) == 1
+
+
+def test_refused_login_waits_until_it_is_replaced(store, server):
+    live = store.home / "auth.json"
+    live.write_bytes(chat())
+    store.add()
+    server.usage_error = http_error(401)
+    assert states() == states() == ["login expired"]
+    assert len(server.checks) == 1
+    server.usage_error = None
+    live.write_bytes(chat(expires=int(time.time()) + 1000))
+    assert states() == ["ok"]
+
+
+def used(*percents, reset=None, seconds=(18000, 604800), **extra):
+    return {"state": "ok", "windows": [
+        {"usedPercent": percent, "seconds": length, "resetAt": reset}
+        for percent, length in zip(percents, seconds)], **extra}
+
+
+@pytest.fixture
+def usage(store, monkeypatch):
+    """Saves one login per name, the first one live, each with the given usage."""
+    def setup(**readings):
+        for name in readings:
+            if not store.index.exists():
+                (store.home / "auth.json").write_bytes(chat(name))
+                store.add(name)
+            else:
+                signin(monkeypatch, store, chat(name), name)
+        monkeypatch.setattr(views, "fetch_usage", lambda login: readings[login.workspace])
+    return setup
+
+
+def test_usable_first_orders_like_claude(store, usage, monkeypatch, capsys):
+    soon, late = int(time.time()) + 1830, int(time.time()) + 90000
+    full = {"name": "extra", "usedPercent": 100, "seconds": 18000, "resetAt": late}
+    usage(unknown={"state": "unavailable"}, endless=used(100), late=used(100, 100, reset=late),
+          monthly=used(100, reset=soon, seconds=(2592000,)), free=used(99, 20, scoped=[full]))
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "list", "--usable-first", "--json")
+    rows = json.loads(capsys.readouterr().out)["accounts"]
+    assert [row["alias"] for row in rows] == ["free", "monthly", "late", "endless", "unknown"]
+    assert [datetime.fromisoformat(row["usableAt"]).timestamp() if "usableAt" in row else None
+            for row in rows] == [None, soon, late, None, None]
+    invoke(monkeypatch, "codex", "list", "--usable-first")
+    heads = [line for line in capsys.readouterr().out.splitlines() if "same@example.test" in line]
+    assert ["usable in" in line for line in heads] == [False, True, True, False, False]
+    assert "usable in 30m" in heads[1]
+    invoke(monkeypatch, "codex", "list")
+    assert "usable in" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("strategy, readings, disabled, picks", [
+    ("best", dict(a=used(50), b=used(40), c=used(10, 90)), "", "b"),
+    ("best", dict(a=used(50), b=used(50)), "", "already-best"),
+    ("best", dict(a=used(50), b=used(60), c={"state": "unavailable"}), "", "usage-unavailable"),
+    ("best", dict(a={"state": "unavailable"}, b=used(0)), "", "usage-unavailable"),
+    ("best", dict(a=used(100), b=used(0, 100)), "", "candidates-exhausted"),
+    ("best", dict(a=used(50), b=used(0), c=used(20)), "b", "c"),
+    ("next-available", dict(a=used(0), b=used(100), c=used(99)), "", "c"),
+    ("next-available", dict(a=used(0), b={"state": "unavailable"}, c=used(0)), "", "b"),
+    ("next-available", dict(a=used(0), b=used(0, 100)), "", "candidates-exhausted"),
+    ("next-available", dict(a=used(0), b=used(0)), "b", "no-valid-target"),
+])
+def test_switch_strategies(store, usage, monkeypatch, capsys, strategy, readings, disabled, picks):
+    usage(**readings)
+    if disabled:
+        store.edit(disabled, "disable")
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "switch", "--strategy", strategy, "--json")
+    result = json.loads(capsys.readouterr().out)
+    assert result["strategy"] == strategy
+    if len(picks) == 1:
+        assert result["switched"] and result["to"]["workspace"] == picks
+    else:
+        assert not result["switched"] and result["reason"] == picks and result["to"]["workspace"] == "a"
+    assert Login.read(store.home).workspace == result["to"]["workspace"]
+
+
+def test_strategies_skip_accounts_a_switch_would_fail_on(store, usage, monkeypatch, capsys):
+    usage(a=used(90), signedout=used(0), running=used(0), c=used(10))
+    with store.locked():
+        folders = {a.workspace: store.profile(a.uid) for a in store.accounts}
+    (folders["signedout"] / "auth.json").unlink()
+    (folders["running"] / "run.pid").write_text(str(os.getpid()))
+    capsys.readouterr()
+    for strategy in ("next-available", "best"):
+        invoke(monkeypatch, "codex", "switch", "--strategy", strategy)
+        assert Login.read(store.home).workspace == "c"
+        store.switch("1")
+    output = capsys.readouterr().out
+    assert "Skipping Account-2 (re-login needed, run cswap codex login 2)" in output
+    assert "Skipping Account-3 (open in `cswap codex run`)" in output
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, "codex", "switch", "c", "--strategy", "best")
+
+
+@pytest.mark.parametrize("args", [(), ("--strategy", "next-available"), ("--strategy", "best")])
+@pytest.mark.parametrize("why", ["sign in again", "renewed login not saved"])
+def test_switch_never_picks_a_login_known_to_be_dead(store, pair, server, monkeypatch, capsys, args, why):
+    three = signin(monkeypatch, store, chat("three"), "three")
+    if why == "sign in again":
+        server.error = 400, {"error": "invalid_grant"}
+    else:
+        server.reply = {"id_token": jwt(sub="someone-else")}
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", expires=0))
+    assert states() == ["ok", why, "ok"]
+    monkeypatch.setattr(views, "fetch_usage", lambda login: used(50 if login.uid == pair[0].uid else 5))
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "switch", *args, "--json")
+    result = json.loads(capsys.readouterr().out)
+    assert result["to"]["alias"] == "three" and Login.read(store.home).uid == three.uid
+    assert result["warnings"] == ["Skipped Account-2 (re-login needed, run cswap codex login 2)"]
+
+    # With no other account left, stay and say how to repair it.
+    store.switch("1")
+    store.edit("three", "disable")
+    if args:
+        invoke(monkeypatch, "codex", "switch", *args)
+        said = capsys.readouterr().out
+    else:
+        with pytest.raises(SystemExit):
+            invoke(monkeypatch, "codex", "switch")
+        said = capsys.readouterr().err
+    assert "Log in again with: cswap codex login 2" in said and "Switched" not in said
+    assert Login.read(store.home).uid == pair[0].uid
+    # Naming it still switches, and an expired login that wasn't refused is no reason to skip.
+    if why == "sign in again":
+        assert store.switch("2").uid == pair[1].uid
+        store.switch("1")
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", expires=1))
+    assert store.switch().uid == pair[1].uid
+
+
+@pytest.mark.parametrize("args", [(), ("--strategy", "next-available")])
+def test_switch_can_pick_a_login_that_only_needs_saving(store, unsaved, monkeypatch, args):
+    invoke(monkeypatch, "codex", "switch", *args)
+    assert refresh_token(store.home) == "idle-next"
+
+
+def test_token_status_names_each_login_without_its_token(store, pair, server, monkeypatch, capsys):
+    signin(monkeypatch, store, api(), "key")
+    server.error = 500, {}
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", refresh="", expires=0))
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "list", "--token-status")
+    lines = [line for line in capsys.readouterr().out.splitlines() if "login:" in line]
+    assert len(lines) == 2 and "secret" not in str(lines) and "signature" not in str(lines)
+    assert "live login: fresh, refresh token yes, expires" in lines[0] and "in 14m" in lines[0]
+    assert "saved login: expired, refresh token no" in lines[1]
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, "codex", "list", "--token-status", "--json")
+
+
+def test_reused_slot_never_shows_the_previous_account(store, pair, server, monkeypatch):
+    assert states() == ["ok", "ok"]
+
+    def replace_account():
+        server.usage_during = lambda: None
+        store.edit("2", "remove")
+        assert signin(monkeypatch, store, chat("three"), "new").number == 2
+
+    # Once between two checks, once while a check of the old account is running.
+    server.usage_during = replace_account
+    states()
+    server.usage_error = OSError()
+    row = views.snapshot(internal=True)["accounts"][1]
+    assert row["alias"] == "new" and row["usage"] == {"state": "unavailable"}
+    assert row["entry"].last_good is None
+    assert "5%" not in views.text(views.snapshot(internal=True)).split("new")[1]
 
 
 def test_claudex_swap_does_not_offer_or_install_upstream_updates(monkeypatch, capsys):
@@ -295,6 +828,10 @@ def test_combined_views_and_targeted_actions(store, monkeypatch, capsys):
         output = capsys.readouterr().out
         assert output.index("Claude Code") < output.index("Codex") < output.index("work")
         assert ("home" in output) == (cmd == "list")
+        if cmd == "list":
+            invoke(monkeypatch, "list", "--usable-first", "--token-status")
+            fake.list_accounts.assert_called_with(show_token_status=True, json_output=False, usable_first=True)
+            assert "home" in capsys.readouterr().out
         assert "test-only" not in output
         invoke(monkeypatch, cmd, "--json")
         payload = json.loads(capsys.readouterr().out)
@@ -454,7 +991,7 @@ def test_custom_duration_and_passed_reset_in_all_views(store, pair, monkeypatch)
         {"seconds": 18000, "usedPercent": 98, "resetAt": int(time.time()) - 60},
     ]}
     monkeypatch.setattr(views, "fetch_usage", lambda _: reading)
-    view = views.snapshot()
+    view = views.snapshot(internal=True)
     acc = views.card(view["accounts"][0])
     for rendered in (views.text(view), account_card_text(acc, 110).plain,
                      mini_account_text(acc, time.time()).plain):
@@ -502,7 +1039,7 @@ def test_daemon_restart_rechecks_selection(store, pair, monkeypatch):
 def test_daemon_warning_preserves_disk_identity(store, pair, monkeypatch):
     monkeypatch.setattr("claude_swap.codex.daemon.may_be_stale", lambda: True)
     monkeypatch.setattr(views, "fetch_usage", lambda _: {"state": "unavailable"})
-    view = views.snapshot(status=True)
+    view = views.snapshot(status=True, internal=True)
     assert view["activeAccountNumber"] == "1"
     assert "--no-daemon" in views.text(view, status=True)
 
@@ -534,6 +1071,26 @@ def test_interactive_restart_is_opt_in(store, pair, monkeypatch, capsys, answer,
     else:
         restart.assert_not_called()
         assert "--no-daemon" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_switch_to_the_login_in_use(store, pair, monkeypatch, capsys, stale):
+    from claude_swap.codex import daemon
+
+    monkeypatch.setattr(daemon, "running", lambda: True)
+    monkeypatch.setattr(daemon, "may_be_stale", lambda: stale)
+    monkeypatch.setattr(daemon, "restart", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda message: prompts.append(message) or "n")
+    invoke(monkeypatch, "codex", "switch", "personal")
+    out = capsys.readouterr().out
+    assert "Already on" in out and "Switched to" not in out and "Selected" not in out
+    assert bool(prompts) is stale and ("--no-daemon" in out) is stale
+    invoke(monkeypatch, "codex", "switch", "personal", "--json")
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["daemonRestarted"] is False and ("warning" in payload) is stale
 
 
 def test_unrecognized_switch_option_never_rotates_credentials(store, pair, monkeypatch):

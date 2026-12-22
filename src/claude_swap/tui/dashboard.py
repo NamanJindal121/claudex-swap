@@ -5,12 +5,14 @@ one-line minis); the arrow keys drive the *menu*, not the accounts. Anything
 account-targeted opens a context of its own:
 
 - ``s`` / menu "Switch account" → :class:`SwitchScreen` — every account
-  full-size, Enter switches, pops back.
+  full-size, Enter switches, pops back. Unavailable while there is no other
+  account to switch to.
 - ``w`` / menu "Watch accounts" / ``cswap watch`` → :class:`WatchScreen` —
   the same full cards but read-only: a live monitor. ``s`` arms selection
-  (cursor appears on the active account), Enter switches and *stays
-  watching*, Esc disarms.
-- "Remove account" nests into a submenu listing the accounts.
+  (cursor appears on the first account to switch to), Enter switches and
+  *stays watching*, Esc disarms.
+- "Add", "Disable / enable" and "Remove account" nest into submenus, with a
+  heading per service when they cover Codex too.
 
 No global command palette: actions live where their context is.
 """
@@ -26,8 +28,16 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
-from claude_swap.models import AccountsSnapshot
-from claude_swap.tui.widgets import AccountItem, AccountsPanel, CodexItem, MenuItem
+from claude_swap.codex import views as codex_views
+from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.tui.widgets import (
+    AccountItem,
+    AccountsPanel,
+    CodexItem,
+    MenuItem,
+    ServiceHeading,
+)
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
@@ -37,6 +47,23 @@ FLASH_S = 1.5  # how long a just-refreshed row stays highlighted
 MenuEntries = list[tuple[str, str]]  # (label, action_id)
 
 _BACK = ("← back", "back")
+
+
+def _show_heading(event: ListView.Highlighted) -> None:
+    """Scroll a service's heading into view along with its first entry."""
+    index = event.list_view.index
+    if index and isinstance(event.list_view.children[index - 1], ServiceHeading):
+        event.list_view.children[index - 1].scroll_visible(animate=False)
+
+
+def _in_use(others_usable: list[bool]) -> str:
+    """Why the account in use can't be removed. ``others_usable``: for each other
+    account, whether a switch to it would work. A disabled one counts."""
+    if not others_usable:
+        return "in use, and the only account"
+    if not any(others_usable):
+        return "in use, and no other account is signed in"
+    return "in use, switch to another first"
 
 
 class DashboardScreen(Screen):
@@ -56,8 +83,11 @@ class DashboardScreen(Screen):
 
     def __init__(self) -> None:
         super().__init__()
-        # Stack of (title, entries); depth 1 = root menu.
-        self._menu_stack: list[tuple[str, MenuEntries]] = []
+        # Stack of (title, what lists its entries); depth 1 = root menu.
+        self._menu_stack: list[tuple[str, Callable[[], MenuEntries]]] = []
+        self._menu_lock = asyncio.Lock()
+        # The accounts the drawn menu names, by number: what its rows act on.
+        self._listed: dict[str, AccountSnapshot] = {}
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(id="accounts-panel")
@@ -67,7 +97,64 @@ class DashboardScreen(Screen):
 
     async def on_mount(self) -> None:
         self.query_one("#menu", ListView).focus()
-        await self._push_menu("menu", self._root_entries())
+        await self._push_menu("menu", self._root_entries)
+        self.watch(self.app, "snapshot", self._update_menu)
+        self.watch(self.app, "switch_targets", self._update_menu)
+        self.watch(self.app, "codex_view", self._update_menu)
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        # Allowed while the accounts load, so nothing flickers for most people.
+        return action != "open_switch" or self.app.switch_targets != frozenset()
+
+    async def _update_menu(self) -> None:
+        """Fit the menu to the accounts loaded so far, adding any it lacks."""
+        async with self._menu_lock:
+            menu = self.query_one("#menu", ListView)
+            drawn = {"heading", *(item.action_id for item in menu.query(MenuItem))}
+            _title, entries = self._menu_stack[-1]
+            if any(action_id not in drawn for _, action_id in entries()):
+                await self._draw_menu(keep=menu.highlighted_child)
+            else:
+                self._fit_entries()
+
+    def _fit_entries(self) -> None:
+        menu = self.query_one("#menu", ListView)
+        for item in menu.query(MenuItem):
+            claude_only = item.action_id == "auto" and self.app.codex_listed
+            item.show("Claude auto-switch view" if claude_only else item.label,
+                      self._blocked(item.action_id))
+        if menu.highlighted_child is None or menu.highlighted_child.disabled:
+            menu.action_cursor_down()
+
+    def _blocked(self, action_id: str) -> str | None:
+        """Why an entry can't be chosen now, if it can't."""
+        rows = (self.app.codex_view or {}).get("accounts", [])
+        if action_id == "switch" and self.app.switch_targets == frozenset():
+            return "no other account"
+        if action_id == "add-codex-login" and any(row["active"] for row in rows):
+            return "already saved"
+        if action_id.startswith("remove:codex:"):
+            row = self.app.codex_row(action_id.removeprefix("remove:codex:"))
+            if row is None:
+                return "no longer listed"
+            if row["active"]:
+                return _in_use([not codex_views.signed_out(other)
+                                for other in rows if other is not row])
+            if row["running"]:
+                return "open in `cswap codex run`, close it first"
+        elif action_id.startswith("remove:"):
+            accounts = self.app.snapshot.accounts if self.app.snapshot else ()
+            acc = next((a for a in accounts if f"remove:{a.number}" == action_id), None)
+            if acc is None:
+                return "no longer listed"
+            if acc.is_active:
+                return _in_use([
+                    other.switchable and other.usage.sentinel != USAGE_RELOGIN_REQUIRED
+                    for other in accounts if other is not acc
+                ])
+            if self.app.switcher.live_session_pids_for(acc.number, acc.email):
+                return "open in `cswap run`, close it first"
+        return None
 
     # -- menu plumbing --------------------------------------------------------
 
@@ -85,43 +172,53 @@ class DashboardScreen(Screen):
             ("Quit", "quit"),
         ]
 
+    def _by_service(self, claude: MenuEntries, codex: MenuEntries) -> MenuEntries:
+        """All entries and a way back, under a heading per service if any are for Codex."""
+        if codex:
+            claude = [("Claude Code", "heading"), *claude] if claude else []
+            codex = [("Codex", "heading"), *codex]
+        return [*claude, *codex, _BACK]
+
     def _add_entries(self) -> MenuEntries:
         snap = self.app.snapshot
         saved = "  (already saved, refreshes the copy)" if snap and snap.active_number else ""
-        return [
-            ("Sign in to another account…", "add-signin"),
-            (f"From current Claude Code login{saved}", "add-login"),
-            ("From a setup-token / API key…", "add-token"),
-            _BACK,
-        ]
+        return self._by_service(
+            [
+                ("Sign in to another account…", "add-signin"),
+                (f"From current Claude Code login{saved}", "add-login"),
+                ("From a setup-token / API key…", "add-token"),
+            ],
+            [
+                ("Sign in to another account…", "add-codex-signin"),
+                ("From current Codex login", "add-codex-login"),
+            ] if self.app.codex_offered else [],
+        )
 
-    def _remove_entries(self) -> MenuEntries:
+    def _account_entries(
+        self, action: str, label: Callable[[AccountSnapshot], str] = lambda acc: ""
+    ) -> MenuEntries:
+        """One row per account: its name, then ``label``."""
+
+        def name(acc: AccountSnapshot, tag: bool) -> str:
+            who = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
+            return f"{acc.number}  {who}" + (f"  [{acc.display_tag}]" if tag else "") + label(acc)
+
         snap = self.app.snapshot
-        entries: MenuEntries = [
-            (
-                f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
-                + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
-                f"remove:{acc.number}",
-            )
-            for acc in (snap.accounts if snap else ())
-        ]
-        entries.append(_BACK)
-        return entries
+        accounts = snap.accounts if snap else ()
+        rows = (self.app.codex_view or {}).get("accounts", [])
+        cards = [codex_views.card(row) for row in rows]
+        return self._by_service(
+            [(name(acc, self.app.tag_shown(acc)), f"{action}:{acc.number}")
+             for acc in accounts],
+            [(name(acc, self.app.codex_tag_shown(acc)), f"{action}:codex:{row['uid']}")
+             for acc, row in zip(cards, rows)],
+        )
 
     def _disable_entries(self) -> MenuEntries:
-        """One row per account, labelled with its current state and the action
-        selecting it will take (enable a disabled one, disable an active one)."""
-        snap = self.app.snapshot
-        entries: MenuEntries = []
-        for acc in (snap.accounts if snap else ()):
-            name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
-            action = "→ enable" if acc.disabled else "→ disable"
-            state = "  (disabled)" if acc.disabled else ""
-            entries.append(
-                (f"{acc.number}  {name}{state}   {action}", f"disable:{acc.number}")
-            )
-        entries.append(_BACK)
-        return entries
+        """Each account's current state, and what selecting it does."""
+        return self._account_entries("disable", lambda acc: (
+            "  (disabled)   → enable" if acc.disabled else "   → disable"
+        ))
 
     def _theme_entries(self) -> MenuEntries:
         """dark / light / auto, with the active setting marked."""
@@ -133,7 +230,7 @@ class DashboardScreen(Screen):
         entries.append(_BACK)
         return entries
 
-    async def _push_menu(self, title: str, entries: MenuEntries) -> None:
+    async def _push_menu(self, title: str, entries: Callable[[], MenuEntries]) -> None:
         self._menu_stack.append((title, entries))
         await self._render_menu()
 
@@ -143,16 +240,34 @@ class DashboardScreen(Screen):
             await self._render_menu()
 
     async def _render_menu(self) -> None:
-        title, entries = self._menu_stack[-1]
-        crumb = " › ".join(t for t, _ in self._menu_stack)
+        async with self._menu_lock:
+            await self._draw_menu()
+
+    async def _draw_menu(self, keep: MenuItem | None = None) -> None:
+        """Draw the open menu. The cursor stays on ``keep``, or goes to the way
+        back if that entry changed, so Enter never acts on another account."""
+        entries = self._menu_stack[-1][1]()
+        snap = self.app.snapshot
+        self._listed = {acc.number: acc for acc in (snap.accounts if snap else ())}
+        crumb = " › ".join(title for title, _ in self._menu_stack)
         self.query_one("#menu-title", Static).update(crumb)
         menu = self.query_one("#menu", ListView)
         await menu.clear()
         await menu.extend(
-            MenuItem(label, action_id, muted=(action_id == "back"))
+            ServiceHeading(label, classes="codex" if label == "Codex" else None)
+            if action_id == "heading"
+            else MenuItem(label, action_id, muted=(action_id == "back"))
             for label, action_id in entries
         )
-        menu.index = 0
+        if keep is None:
+            menu.index = 0
+        else:
+            kept = (keep.label, keep.action_id)
+            menu.index = entries.index(kept) if kept in entries else len(entries) - 1
+        self._fit_entries()
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        _show_heading(event)
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
@@ -168,34 +283,34 @@ class DashboardScreen(Screen):
             "add-signin": app.action_add_signin,
             "add-login": app.action_add_current,
             "add-token": app.action_add_token,
+            "add-codex-signin": app.action_add_codex_signin,
+            "add-codex-login": app.action_add_codex_current,
             "quit": app.exit,
         }
         if action_id == "back":
             await self._pop_menu()
         elif action_id == "add-menu":
-            await self._push_menu("add account", self._add_entries())
+            await self._push_menu("add account", self._add_entries)
         elif action_id == "remove-menu":
-            await self._push_menu("remove account", self._remove_entries())
+            await self._push_menu("remove account", partial(self._account_entries, "remove"))
+        elif action_id.startswith("remove:codex:"):
+            app.confirm_remove_codex(action_id.removeprefix("remove:codex:"))
         elif action_id.startswith("remove:"):
-            number = action_id.split(":", 1)[1]
-            snap = app.snapshot
-            email = next(
-                (a.email for a in (snap.accounts if snap else ()) if a.number == number),
-                "?",
-            )
-            app.confirm_remove(number, email)
+            app.confirm_remove(self._listed[action_id.split(":", 1)[1]])
         elif action_id == "theme-menu":
-            await self._push_menu("theme", self._theme_entries())
+            await self._push_menu("theme", self._theme_entries)
         elif action_id.startswith("theme:"):
             name = action_id.split(":", 1)[1]
             app.apply_theme(name)
             app.notify(f"Theme: {name}")
             await self._pop_menu()
         elif action_id == "disable-menu":
-            await self._push_menu("disable / enable", self._disable_entries())
+            await self._push_menu("disable / enable", self._disable_entries)
+        elif action_id.startswith("disable:codex:"):
+            app.do_toggle_disabled_codex(action_id.removeprefix("disable:codex:"))
+            await self._pop_menu()
         elif action_id.startswith("disable:"):
-            number = action_id.split(":", 1)[1]
-            app.do_toggle_disabled(number)
+            app.do_toggle_disabled(self._listed[action_id.split(":", 1)[1]])
             await self._pop_menu()
         else:
             actions[action_id]()
@@ -258,22 +373,23 @@ class AccountListScreen(Screen):
         if message:
             note.update(f"Codex: {message}")
         listview = self.query_one("#accounts", ListView)
-        numbers = [acc.number for acc in snap.accounts] + ["codex:" + row["uid"] for row in rows]
+        entries = [(acc.number, partial(AccountItem, acc)) for acc in snap.accounts]
+        if rows:
+            # A heading is a list row too: its "" keeps _numbers in step with the list.
+            if entries:
+                entries.insert(0, ("", partial(ServiceHeading, "Claude Code")))
+            entries.append(("", partial(ServiceHeading, "Codex", classes="codex")))
+            entries += [("codex:" + row["uid"], partial(CodexItem, row)) for row in rows]
+        numbers = [key for key, _ in entries]
         if numbers != self._numbers:
-            first_build = not self._numbers
             previous = listview.index
             if previous is not None and previous < len(self._numbers):
                 key = self._numbers[previous]
                 previous = numbers.index(key) if key in numbers else None
             await listview.clear()
-            items = [AccountItem(acc) for acc in snap.accounts]
-            await listview.extend([*items, *(CodexItem(row) for row in rows)])
+            await listview.extend(make() for _, make in entries)
             self._numbers = numbers
-            listview.index = (
-                self._index_after_build(snap, first_build, previous)
-                if numbers
-                else None
-            )
+            listview.index = self._index_after_build(previous) if numbers else None
         else:
             for item, acc in zip(listview.query(AccountItem), snap.accounts):
                 item.set_account(acc)
@@ -281,30 +397,29 @@ class AccountListScreen(Screen):
                 item.set_row(row)
         self._flash_updated(snap, listview)
 
-    def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
-    ) -> int | None:
-        """Where the cursor lands after the list is (re)built."""
-        if first_build:
-            return self._active_index(snap)
-        return min(previous or 0, len(self._numbers) - 1)
+    def _index_after_build(self, previous: int | None) -> int | None:
+        """Where the cursor lands after the list is (re)built. One left on an
+        account in use moves on: the other service may have loaded later."""
+        targets = self.app.switch_targets or ()
+        if previous is not None and self._numbers[previous] in targets:
+            return previous
+        return self._start_index()
 
-    def _active_index(self, snap: AccountsSnapshot) -> int:
-        return next(
-            (
-                i
-                for i, acc in enumerate(snap.accounts)
-                if acc.number == snap.active_number
-            ),
-            0,
-        )
+    def _start_index(self) -> int:
+        """The first account a switch could move to, or else the first account."""
+        targets = self.app.switch_targets or ()
+        accounts = [i for i, key in enumerate(self._numbers) if key]
+        return next((i for i in accounts if self._numbers[i] in targets), accounts[0])
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        _show_heading(event)
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
         new_stamps = {acc.number: acc.usage.fetched_at for acc in snap.accounts}
         for row in (self.app.codex_view or {}).get("accounts", []):
             if row["usage"]["state"] == "ok":
-                new_stamps["codex:" + row["uid"]] = row.get("fetchedAt")
+                new_stamps["codex:" + row["uid"]] = row["entry"].fetched_at
         if self._stamps:
             changed = {
                 num
@@ -332,7 +447,9 @@ class SwitchScreen(AccountListScreen):
         # so "Switch" is visible in the footer; the action delegates right back
         # to the list cursor, so behavior is identical.
         Binding("enter", "select_highlighted", "Switch", priority=True),
-        Binding("b", "app.switch_best", "Best pick"),
+        # One key, two labels: check_action shows the one that fits.
+        Binding("b", "best_pick(False)", "Best pick"),
+        Binding("b", "best_pick(True)", "Best Claude pick"),
         Binding("escape,q,s", "back", "Back"),
         Binding("j", "cursor_down", show=False),
         Binding("k", "cursor_up", show=False),
@@ -343,15 +460,26 @@ class SwitchScreen(AccountListScreen):
         self.query_one("#accounts", ListView).focus()
         super().on_mount()
 
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "best_pick":  # Claude accounts only
+            return parameters == (self.app.codex_listed,) and any(
+                not key.startswith("codex:") for key in self.app.switch_targets or ()
+            )
+        return True
+
+    def action_best_pick(self, _codex_listed: bool) -> None:
+        self.app.action_switch_best()
+
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
         if isinstance(item, CodexItem):
             self.app.do_switch_codex(item.number, item.uid)
         elif isinstance(item, AccountItem):
-            self.app.do_switch(item.number)
+            self.app.do_switch(item.acc)
         else:
             return
-        self.app.pop_screen()
+        if not item.active:
+            self.app.pop_screen()
 
     def action_select_highlighted(self) -> None:
         listview = self.query_one("#accounts", ListView)
@@ -365,7 +493,7 @@ class SwitchScreen(AccountListScreen):
 class WatchScreen(AccountListScreen):
     """Live monitor of every account, full detail, hands-off by default.
 
-    ``s`` arms selection (cursor appears on the active account); Enter then
+    ``s`` arms selection (cursor appears on the first account to switch to); Enter then
     switches and stays here — you keep watching on the new account. Esc
     disarms selection first, then leaves the screen.
     """
@@ -374,12 +502,13 @@ class WatchScreen(AccountListScreen):
     _SELECT_TITLE = "switch to which account? · enter confirm · esc cancel"
 
     BINDINGS = [
-        Binding("s", "toggle_select", "Switch"),
+        Binding("s", "start_select", "Switch"),
         Binding("enter", "select_highlighted", "Confirm", priority=True),
         Binding("f", "app.refresh_full", "Refresh", show=False),
         Binding("escape,q", "back", "Back"),
-        Binding("down,j", "nav_down", show=False),
-        Binding("up,k", "nav_up", show=False),
+        # priority: the focused ListView would move its cursor instead of scrolling.
+        Binding("down,j", "nav_down", show=False, priority=True),
+        Binding("up,k", "nav_up", show=False, priority=True),
     ]
 
     def __init__(self) -> None:
@@ -404,23 +533,22 @@ class WatchScreen(AccountListScreen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action == "select_highlighted" and not self._selecting:
             return False  # hidden and inert until selection is armed
+        if action == "start_select":
+            return not self._selecting and bool(self.app.switch_targets)
         return True
 
-    def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
-    ) -> int | None:
+    def _index_after_build(self, previous: int | None) -> int | None:
         if not self._selecting:
             return None  # monitor mode: no cursor at all
-        return super()._index_after_build(snap, first_build, previous)
+        return super()._index_after_build(previous)
 
     def _set_selecting(self, on: bool) -> None:
         self._selecting = on
         listview = self.query_one("#accounts", ListView)
         title = self.query_one("#list-title", Static)
         if on:
-            snap = self.app.snapshot
             if self._numbers:
-                listview.index = self._active_index(snap) if snap else 0
+                listview.index = self._start_index()
             listview.focus()
             title.update(self._SELECT_TITLE)
         else:
@@ -429,20 +557,22 @@ class WatchScreen(AccountListScreen):
             title.update(self._title_text())
         self.refresh_bindings()
 
-    def action_toggle_select(self) -> None:
-        self._set_selecting(not self._selecting)
+    def action_start_select(self) -> None:
+        self._set_selecting(True)
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if not self._selecting:
-            return  # e.g. a stray click while just watching
+            event.list_view.index = None  # a click while just watching
+            return
         item = event.item
         if isinstance(item, CodexItem):
             self.app.do_switch_codex(item.number, item.uid)
         elif isinstance(item, AccountItem):
-            self.app.do_switch(item.number)
+            self.app.do_switch(item.acc)
         else:
             return
-        self._set_selecting(False)  # stay here, keep watching
+        if not item.active:
+            self._set_selecting(False)  # stay here, keep watching
 
     def action_select_highlighted(self) -> None:
         if self._selecting:
