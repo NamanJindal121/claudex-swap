@@ -9,7 +9,7 @@
 
 Monitor usage limits, track reset times, and switch between multiple accounts without juggling logins. Even with one login per service, you can see both without switching.
 
-![Example of cswap list with two Claude Code accounts and one Codex account, showing usage percentages and reset countdowns](https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/claudex-swap-list.png)
+<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/claudex-swap-list.png" width="760" alt="cswap list with two Claude Code accounts and one Codex account: plans, usage bars coloured by how full they are, and reset times">
 
 ## Installation
 
@@ -125,7 +125,9 @@ cswap list     # one-off snapshot
 cswap watch    # live view, stays open
 ```
 
-<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/cswap-list.png" width="760" alt="cswap list on a terminal: a usage bar per window, coloured by severity, with reset times and the active account marked">
+The list also shows extra limits an account has, how old the numbers are when a check fails, and which accounts need a new sign-in:
+
+<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/cswap-list.png" width="760" alt="cswap list with an extra weekly limit for one model, an account last read 23 minutes ago because the check failed, and a Codex account that needs a new sign-in">
 
 Or let claudex-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
 
@@ -245,7 +247,7 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. The auto-switcher in it is for Claude accounts only so far. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
-<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
+<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-watch.png" width="760" alt="cswap watch with Claude and Codex accounts under their own headings: live 5h and 7d usage bars, reset times and the active account of each">
 
 ### Refresh expired tokens
 
