@@ -35,6 +35,7 @@ CODEX = [account("personal", HOME, "plus", (6, 262), (21, 8130)), account("work"
 PICTURES = {
     "claudex-swap-list.png": ("list", 17, CLAUDE, CODEX[1:]),
     "tui-watch.png": ("watch", 25, CLAUDE, CODEX),
+    "tui-auto.png": ("tui", 40, CLAUDE, CODEX),
     "cswap-list.png": ("list", 23, [
         account("work", WORK, MAX, (37, 151), (62, 3905), model=("Fable", 88, 3905)),
         account("personal", HOME, PRO, (24, 96), (45, 7315), later=503),
@@ -145,7 +146,11 @@ def record(home, picture):
         os.chdir(home)
         os.execve(argv[0], argv, env)
     written, end = b"", time.monotonic() + 8
+    keys = {"tui": b"g"}.get(command, b"")  # the dashboard's key for the auto-switch screen
     while (left := end - time.monotonic()) > 0:
+        if keys and left < 5:
+            os.write(terminal, keys)
+            keys = b""
         if select.select([terminal], [], [], left)[0]:
             try:
                 written += os.read(terminal, 65536)
@@ -153,7 +158,7 @@ def record(home, picture):
                 break
     os.kill(pid, signal.SIGTERM)
     os.waitpid(pid, 0)
-    return written if command == "watch" else f"\x1b[1;32m$\x1b[0m cswap {command}\r\n".encode() + written
+    return written if command in ("watch", "tui") else f"\x1b[1;32m$\x1b[0m cswap {command}\r\n".encode() + written
 
 
 def draw(written, rows, png, folder):

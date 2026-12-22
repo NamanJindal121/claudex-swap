@@ -472,7 +472,9 @@ class AccountsPanel(Static):
         self.watch(self.app, "theme", lambda _t: self.refresh(layout=True))
 
     def render(self) -> Text:
-        view = self.app.codex_view if self._show_minis else None
+        view = self.app.codex_view
+        if not self._show_minis and not self.app.codex_listed:
+            view = None  # the auto screen shows Codex only once there is an account to switch
         codex_accounts = tuple(codex_views.card(row) for row in view["accounts"]) if view else ()
         snap = self.app.snapshot
         self._label_width = usage_label_width(
@@ -499,7 +501,7 @@ class AccountsPanel(Static):
             result.append(self._account_panel(codex_accounts, codex=True))
         elif not view.get("error") and not view.get("proxyOnly"):
             result.append("\nNo managed Codex accounts.", style="dim")
-        for index, account in enumerate(view.get("proxyOnly", ())):
+        for index, account in enumerate(view.get("proxyOnly", ()) if self._show_minis else ()):
             result.append("\n" if index else "\n\n")
             result.append(proxy_only_text(account, palette.for_codex()))
         return result

@@ -121,9 +121,7 @@ class DashboardScreen(Screen):
     def _fit_entries(self) -> None:
         menu = self.query_one("#menu", ListView)
         for item in menu.query(MenuItem):
-            claude_only = item.action_id == "auto" and self.app.codex_listed
-            item.show("Claude auto-switch view" if claude_only else item.label,
-                      self._blocked(item.action_id))
+            item.show(item.label, self._blocked(item.action_id))
         if menu.highlighted_child is None or menu.highlighted_child.disabled:
             menu.action_cursor_down()
 

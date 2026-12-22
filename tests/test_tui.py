@@ -290,6 +290,22 @@ def toasts(app) -> list[tuple[str, str]]:
     return [(note.message, note.severity) for note in app._notifications]
 
 
+@pytest.fixture
+def codex_engine(monkeypatch):
+    class Engine(_FakeEngine):
+        instances: list = []
+
+        def __init__(self, settings, on_event, *, dry_run=False):
+            super().__init__(None, settings, on_event, dry_run=dry_run)
+            _FakeEngine.instances.remove(self)
+            Engine.instances.append(self)
+
+        run = _FakeEngine.run_loop
+
+    monkeypatch.setattr("claude_swap.tui.codexauto.CodexAutoSwitch", Engine)
+    return Engine
+
+
 async def settle(pilot) -> None:
     """Let thread workers finish and their UI updates apply.
 
@@ -1441,7 +1457,7 @@ class TestDashboard:
             await settle(pilot)
             menu = app.screen.query_one("#menu", ListView)
             labels = [str(item.query_one(Static).render()) for item in menu.children]
-            assert ("Claude auto-switch view" if codex else "Auto-switch view") in labels
+            assert "Auto-switch view" in labels
             await menu_select(pilot, "remove-menu")
             await menu_select(pilot, "remove:2")
             assert str(app.screen.query_one(".modal-title", Label).render()) == f"Remove {name}"
@@ -1546,6 +1562,107 @@ class TestDashboard:
             app.request_refresh()
             await settle(pilot)
             assert not offered() and not app.screen.query_one("#codex-note").display
+
+    async def test_auto_screen_has_codex_with_its_own_live_switch(self, tmp_path, fake_engine, codex_engine):
+        from textual.widgets import RichLog, Static
+
+        codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path))
+
+        def shown(selector):
+            return str(app.screen.query_one(selector, Static).render())
+
+        async with app.run_test(size=(100, 50)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            auto = app.screen
+            assert [(e.dry_run, e.settings.threshold) for e in codex_engine.instances] == [(True, 90.0)]
+            assert "Claude auto-switch" in shown("#auto-summary") and "Codex auto-switch" in shown("#codex-summary")
+            assert "Codex" in shown("#auto-active-panel") and "home" in shown("#auto-active-panel")
+            assert "Next best" in shown("#codex-candidates") and "API key" in shown("#codex-candidates")
+            log = "\n".join(line.text for line in auto.query_one("#event-log", RichLog).lines)
+            assert "Codex engine started: DRY-RUN" in log and "Codex: no switch: cooldown" in log
+            assert "Claude: no switch: cooldown" in log
+
+            # Going live asks first, and changes only the service it is for.
+            await pilot.press("o")
+            await pilot.pause()
+            assert "Codex account" in " ".join(str(w.render()) for w in app.screen.query(".modal-body"))
+            await pilot.press("n")
+            await pilot.pause()
+            assert len(codex_engine.instances) == 1
+            await pilot.press("o", "y")
+            await settle(pilot)
+            assert [e.dry_run for e in codex_engine.instances] == [True, False]
+            assert codex_engine.instances[0].stopped and len(fake_engine.instances) == 1
+            assert (shown("#mode-badge").strip(), shown("#codex-badge").strip()) == ("DRY-RUN", "LIVE")
+
+            await pilot.press("t", "right", "enter")
+            await pilot.pause()
+            for engine in (fake_engine.instances[0], codex_engine.instances[1]):
+                assert (engine.settings.threshold, engine.wakes) == (91.0, 1)
+            await pilot.press("escape")
+            await settle(pilot)
+            assert codex_engine.instances[1].stopped and fake_engine.instances[0].stopped
+
+    async def test_auto_screen_without_codex_accounts(self, tmp_path, fake_engine, codex_engine):
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            assert not codex_engine.instances and not app.screen.query_one("#codex-auto").display
+            assert "o" not in app.screen.active_bindings
+            # The last account is removed while its engine runs.
+            store, *_ = codex_logins()
+            app.request_refresh()
+            await settle(pilot)
+            assert "o" in app.screen.active_bindings and not codex_engine.instances[0].stopped
+            app._apply_codex({"accounts": [], "error": "Codex refresh failed."})
+            await pilot.pause()
+            assert not codex_engine.instances[0].stopped
+            app._apply_codex({"accounts": []})
+            await pilot.pause()
+            assert codex_engine.instances[0].stopped and "o" not in app.screen.active_bindings
+
+    async def test_leaving_the_auto_screen_ends_a_waiting_codex_switch(self, tmp_path, fake_engine, monkeypatch):
+        """The real engine, live, while Codex works: it must not switch once the screen is gone."""
+        from claude_swap.codex import auto
+        from claude_swap.codex.activity import Activity
+        from claude_swap.codex.auth import Login
+
+        store, _, home = codex_logins()
+        work = Activity(("a reply is still running in ~/app",))
+        monkeypatch.setattr(auto, "activity", lambda: work)
+        monkeypatch.setattr(auto, "_ASK_AGAIN_S", 0.02)
+        ticks = []
+
+        def tick(self):
+            ticks.append(self.dry_run)
+            self._waiting = True
+            if not self.dry_run:
+                self._note("Waiting to switch to work.", to="x")
+
+        monkeypatch.setattr(auto.CodexAutoSwitch, "tick", tick)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 50)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            await pilot.press("o", "y")
+            await settle(pilot)
+            engine = app.screen.query_one("#codex-auto").engine
+            assert ticks == [True, False] and auto.notice()["to"] == "x"
+            await pilot.press("escape")
+            await settle(pilot)
+            deadline = time.time() + 5
+            while auto.notice() and time.time() < deadline:  # the engine's last act
+                await pilot.pause(0.01)
+            assert engine._stop.is_set() and auto.notice() is None
+            work = None  # Codex is idle now
+            await pilot.pause(0.1)
+            assert ticks == [True, False] and Login.read(store.home).uid == home.uid
 
     async def test_first_codex_login_is_added_from_the_menu(self, tmp_path, monkeypatch):
         from claude_swap.codex.store import Store

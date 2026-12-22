@@ -147,7 +147,7 @@ class CswapApp(App):
         one store-only lane. Auto mode already has an engine fetching, so it
         launches only store-only snapshots.
         """
-        if self._include_codex and not self._codex_refreshing and not self._store_only:
+        if self._include_codex and not self._codex_refreshing:
             self._codex_refreshing = True
             self.run_worker(
                 partial(self._codex_refresh, self._full_next), thread=True,

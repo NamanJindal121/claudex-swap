@@ -10,6 +10,9 @@ The active account's full card sits on top (same widget as the dashboard's
 panel, with the threshold tick); this screen adds the engine badge, the
 ranked switch candidates, and the decision log. While it is up, the app's
 snapshot poller runs store-only: the engine is the only fetcher.
+
+With Codex accounts listed, ``CodexAuto`` adds their half below, with an engine
+and a live switch of its own. The threshold and the log are shared.
 """
 
 from __future__ import annotations
@@ -30,10 +33,12 @@ from claude_swap.autoswitch import (
     AutoSwitchEvent,
     pct_label,
 )
+from claude_swap.codex.views import ALL_WINDOWS
 from claude_swap.lines import binding_window
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
+from claude_swap.tui.codexauto import CodexAuto
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import AccountsPanel, fit_login, login_segment
@@ -46,11 +51,13 @@ _EVENT_ROLES = {
     "error": "sev_warn",
     "account-quarantined": "sev_warn",
     "all-exhausted": "sev_crit",
+    "waiting": "sev_warn",
+    "notice": "sev_warn",
 }
 _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}
 
 
-def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Text:
+def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK, service: str = "") -> Text:
     """Log line for one engine event, styled like the CLI's human renderer."""
     role = _EVENT_ROLES.get(event.kind)
     if role is not None:
@@ -59,13 +66,15 @@ def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Te
         style = palette.muted if event.kind in _QUIET_KINDS else palette.foreground
     text = Text()
     text.append(f"{data.clock_stamp()}  ", style=palette.muted)
-    text.append(event.human(), style=style)
+    text.append(service + event.human(), style=style)
     return text
 
 
 class AutoScreen(Screen):
     BINDINGS = [
-        Binding("l", "toggle_live", "Go live / dry-run"),
+        Binding("l", "toggle_live(False)", "Go live / dry-run"),
+        Binding("l", "toggle_live(True)", "Claude live / dry-run"),
+        Binding("o", "toggle_codex", "Codex live / dry-run"),
         Binding("t", "adjust_threshold", "Threshold"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
@@ -95,6 +104,7 @@ class AutoScreen(Screen):
                 yield Static(" DRY-RUN ", id="mode-badge", classes="dry")
                 yield Static("", id="auto-summary")
             yield Static("", id="candidates")
+            yield CodexAuto(id="codex-auto")
         yield RichLog(id="event-log", highlight=False, markup=False, wrap=True)
         yield Footer()
 
@@ -115,7 +125,9 @@ class AutoScreen(Screen):
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "theme", self._on_theme_change)
+        self.watch(self.app, "codex_view", lambda _: self._on_codex_listed())
         self._start_engine(dry_run=True)
+        self._codex.begin()
 
     def on_unmount(self) -> None:
         if self._engine is not None:
@@ -145,6 +157,10 @@ class AutoScreen(Screen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in ("threshold_step", "adjust_done") and not self._adjusting:
             return False  # hidden and inert until adjust mode is armed
+        if action == "toggle_codex":
+            return self.app.codex_listed
+        if action == "toggle_live":
+            return parameters == (self.app.codex_listed,)
         return True
 
     def action_adjust_threshold(self) -> None:
@@ -173,8 +189,9 @@ class AutoScreen(Screen):
         self.refresh_bindings()
         if self._settings.threshold == self._entry_threshold:
             return  # no net change: nothing to announce, no tick to force
-        if self._engine is not None:
-            self._engine.wake()  # show a decision at the new value now
+        for engine in (self._engine, self._codex.engine):
+            if engine is not None:
+                engine.wake()  # show a decision at the new value now
         self.query_one("#event-log", RichLog).write(
             Text(
                 f"— threshold set to {pct_label(self._settings.threshold)}% "
@@ -187,8 +204,9 @@ class AutoScreen(Screen):
         if value == self._settings.threshold:
             return
         self._settings = replace(self._settings, threshold=value)
-        if self._engine is not None:
-            self._engine.apply_threshold(value)
+        for engine in (self._engine, self._codex.engine):
+            if engine is not None:
+                engine.apply_threshold(value)
         self.app.threshold_pct = value
         self.query_one("#auto-active-panel", AccountsPanel).refresh()
         self._update_summary()
@@ -196,11 +214,12 @@ class AutoScreen(Screen):
         # the session value now rather than at the next snapshot: under a
         # weekly line the order and the 5h rows' "(line N%)" both move.
         self._on_snapshot(self.app.snapshot)
+        self._codex.show_view(self.app.codex_view)
 
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
-        text.append("auto-switch · ")
+        text.append("Claude auto-switch · " if self.app.codex_listed else "auto-switch · ")
         text.append(
             f"threshold {pct_label(self._settings.threshold)}%",
             style=palette.accent if self._adjusting else "",
@@ -234,11 +253,14 @@ class AutoScreen(Screen):
             name=f"auto-engine-{'dry' if dry_run else 'live'}",
         )
         self._update_badge()
+        self._log_start(dry_run, "Claude " if self.app.codex_listed else "")
+
+    def _log_start(self, dry_run: bool, service: str) -> None:
         log = self.query_one("#event-log", RichLog)
         mode = "DRY-RUN (watching only)" if dry_run else "LIVE (will switch accounts)"
         log.write(
             Text(
-                f"— engine started: {mode} —",
+                f"— {service}engine started: {mode} —",
                 style=Palette.from_theme(self.app.current_theme).muted,
             )
         )
@@ -254,12 +276,31 @@ class AutoScreen(Screen):
     def _on_engine_event(self, event: AutoSwitchEvent) -> None:
         if not self.is_attached:
             return
-        palette = Palette.from_theme(self.app.current_theme)
-        self.query_one("#event-log", RichLog).write(event_text(event, palette=palette))
+        self._log_event(event, "Claude: " if self.app.codex_listed else "")
         if event.kind == "switch":
             self.app.request_refresh()
 
-    def action_toggle_live(self) -> None:
+    def _log_event(self, event: AutoSwitchEvent, service: str) -> None:
+        palette = Palette.from_theme(self.app.current_theme)
+        if service.startswith("Codex"):
+            palette = palette.for_codex()
+        self.query_one("#event-log", RichLog).write(event_text(event, palette=palette, service=service))
+
+    # -- codex ----------------------------------------------------------------
+
+    @property
+    def _codex(self) -> CodexAuto:
+        return self.query_one("#codex-auto", CodexAuto)
+
+    def _on_codex_listed(self) -> None:
+        self.set_class(self.app.codex_listed, "with-codex")
+        self._update_summary()
+        self.refresh_bindings()
+
+    def action_toggle_codex(self) -> None:
+        self._codex.toggle()
+
+    def action_toggle_live(self, _codex_listed: bool) -> None:
         if self._engine is None:
             return
         if self._engine.dry_run:
@@ -304,7 +345,7 @@ class AutoScreen(Screen):
         )
 
     def _candidates_text(
-        self, snap: AccountsSnapshot, active_number: str | None
+        self, snap: AccountsSnapshot, active_number: str | None, *, codex: bool = False
     ) -> Text:
         """Switch targets ranked by headroom against their own switch lines
         (best first) — the engine's own ordering."""
@@ -317,6 +358,8 @@ class AutoScreen(Screen):
         palette = Palette.from_theme(self.app.current_theme)
         settings = self._settings
         models = parse_model_names(settings.model) if settings else ()
+        if codex:
+            palette, models = palette.for_codex(), ALL_WINDOWS
         threshold = settings.threshold if settings else 90.0
         weekly = settings.weekly_threshold if settings else None
         candidates = [
