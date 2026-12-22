@@ -1,5 +1,7 @@
 name: CI
 
+# macOS has a workflow of its own, macos.yml.
+#
 # Changes to these files alone don't start it: no test reads them.
 on:
   workflow_dispatch:
@@ -53,54 +55,18 @@ jobs:
       - name: Run tests
         # The whole suite in every job, never a selection per system: a test
         # left out of one system's run can fail there while every job stays
-        # green. On macOS that includes the tests against a real Keychain, on
-        # Windows the Textual TUI ones.
+        # green. On Windows that includes the Textual TUI ones.
         #
-        # faulthandler dumps every thread's stack past the budget, the only
-        # clue when a `security` call blocks on an invisible SecurityAgent
-        # dialog. While pyproject sets no faulthandler keys this `-o` is the
-        # only thing setting the budget and the dump does not abort; PR 287
-        # adds them repo-wide at the same 600, after which this is a no-op
-        # and the dump aborts the worker. `timeout-minutes` is the backstop
-        # that holds under either ordering. Off macOS both cost nothing.
+        # faulthandler dumps every thread's stack past the budget, so a test
+        # that hangs shows where. `timeout-minutes` then ends the step.
         timeout-minutes: 15
         run: uv run pytest -o faulthandler_timeout=600
 
-  # These two don't run again after a merge, because the pull request has run
-  # them. For a commit pushed straight to main, start the workflow by hand.
+  # Not again after a merge, because the pull request has run it. For a commit
+  # pushed straight to main, start the workflow by hand.
   windows:
     name: Windows, Python 3.12
     if: github.event_name != 'push'
     runs-on: windows-latest
     env: { UV_PYTHON: '3.12' }
     steps: *steps
-
-  macos:
-    # Both Pythons in one job, because every macOS job waits for a Mac of its
-    # own, and GitHub cancels it when none is free for long.
-    name: macOS, Python 3.12 and 3.15
-    if: github.event_name != 'push'
-    runs-on: macos-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-
-      - name: Python 3.12
-        env: { UV_PYTHON: '3.12' }
-        timeout-minutes: 15
-        run: &checks |
-          uv sync --locked
-          uv run --locked cswap --version
-          uv run --locked cross-swap --version
-          uv run --locked cswap codex switch --help
-          uv run pytest -o faulthandler_timeout=600
-
-      - name: Python 3.15
-        # Also after a failure on 3.12, so that one doesn't hide the other.
-        if: ${{ !cancelled() }}
-        env: { UV_PYTHON: '3.15' }
-        timeout-minutes: 15
-        run: *checks
