@@ -559,10 +559,42 @@ def test_strategies_skip_accounts_a_switch_would_fail_on(store, usage, monkeypat
         assert Login.read(store.home).workspace == "c"
         store.switch("1")
     output = capsys.readouterr().out
-    assert "Skipping Account-2 (sign in again)" in output
+    assert "Skipping Account-2 (re-login needed, run cswap codex login 2)" in output
     assert "Skipping Account-3 (open in `cswap codex run`)" in output
     with pytest.raises(SystemExit):
         invoke(monkeypatch, "codex", "switch", "c", "--strategy", "best")
+
+
+@pytest.mark.parametrize("args", [(), ("--strategy", "next-available"), ("--strategy", "best")])
+def test_switch_never_picks_a_login_known_to_be_dead(store, pair, server, monkeypatch, capsys, args):
+    three = signin(monkeypatch, store, chat("three"), "three")
+    server.error = 400, {"error": "invalid_grant"}
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", expires=0))
+    assert states() == ["ok", "sign in again", "ok"]
+    monkeypatch.setattr(views, "fetch_usage", lambda login: used(50 if login.uid == pair[0].uid else 5))
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "switch", *args, "--json")
+    result = json.loads(capsys.readouterr().out)
+    assert result["to"]["alias"] == "three" and Login.read(store.home).uid == three.uid
+    assert result["warnings"] == ["Skipped Account-2 (re-login needed, run cswap codex login 2)"]
+
+    # With no other account left, stay and say how to repair it.
+    store.switch("1")
+    store.edit("three", "disable")
+    if args:
+        invoke(monkeypatch, "codex", "switch", *args)
+        said = capsys.readouterr().out
+    else:
+        with pytest.raises(SystemExit):
+            invoke(monkeypatch, "codex", "switch")
+        said = capsys.readouterr().err
+    assert "Log in again with: cswap codex login 2" in said and "Switched" not in said
+    assert Login.read(store.home).uid == pair[0].uid
+    # Naming it still switches, and an expired login that wasn't refused is no reason to skip.
+    assert store.switch("2").uid == pair[1].uid
+    store.switch("1")
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", expires=1))
+    assert store.switch().uid == pair[1].uid
 
 
 def test_token_status_names_each_login_without_its_token(store, pair, server, monkeypatch, capsys):

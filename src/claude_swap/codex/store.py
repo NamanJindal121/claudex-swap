@@ -93,6 +93,15 @@ def _env(home: Path) -> dict[str, str]:
     return env
 
 
+def needs_sign_in(number: int | str) -> str:
+    """How a skipped account is named, with the command that repairs it."""
+    return f"Account-{number} (re-login needed, run cswap codex login {number})"
+
+
+def sign_in_again(numbers: list) -> str:
+    return "Log in again with: " + " or ".join(f"cswap codex login {n}" for n in numbers)
+
+
 class Store:
     def __init__(self) -> None:
         self.home = codex_home()
@@ -101,6 +110,7 @@ class Store:
         self.journal = self.root / "switch.json"
         self._reservation = self.root / "hot-reload.json"
         self.accounts: list[Account] = []
+        self.skipped: list[Account] = []  # passed over by the last rotation: dead logins
 
     def profile(self, uid: str) -> Path:
         if not isinstance(uid, str) or not re.fullmatch("[0-9a-f]{64}", uid):
@@ -321,10 +331,29 @@ class Store:
         else:
             start = next((i + 1 for i, a in enumerate(self.accounts) if a.uid == old), 0)
             ordered = self.accounts[start:] + self.accounts[:start]
-            account = next((a for a in ordered if not a.disabled and a.uid != old), None)
+            account, self.skipped = None, []
+            for candidate in ordered:
+                if candidate.disabled or candidate.uid == old:
+                    continue
+                if not self._needs_sign_in(candidate.uid):
+                    account = candidate
+                    break
+                self.skipped.append(candidate)
+            if not account and self.skipped:
+                raise CodexError("No other Codex account can be switched to. "
+                                 + sign_in_again([a.number for a in self.skipped]))
             if not account:
                 raise CodexError("No other enabled Codex accounts.")
         return account
+
+    def _needs_sign_in(self, uid: str) -> bool:
+        """Whether a saved login is missing or known to be dead. Asks no server.
+        One that can't be read is left for the switch to report."""
+        try:
+            login = Login.read(self.profile(uid))
+        except CodexError:
+            return False
+        return not login or self.is_dead(login)
 
     def switch(self, target: str | None = None, *, expected: str | None = None) -> Account:
         check_storage(self.home)

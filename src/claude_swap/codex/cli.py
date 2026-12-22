@@ -13,7 +13,7 @@ from claude_swap.printer import accent, bolded, dimmed, muted
 
 from . import CodexError, daemon
 from .choose import STRATEGIES, choose
-from .store import Store
+from .store import Store, needs_sign_in
 from .views import ACCOUNT_KEYS, REUSE_S, account_info, snapshot, text
 
 
@@ -156,7 +156,7 @@ def main(argv: list[str], prog: str) -> None:
                     raise CodexError("Missing API key.")
             account = store.login(args.account, args.alias, args.method, key)
         elif verb == "switch":
-            picked = {}  # what --strategy adds to the JSON result
+            picked = {}  # what the choice adds to the JSON result
             if args.strategy:
                 if args.account:
                     parser.error("--strategy cannot be combined with an account")
@@ -166,6 +166,11 @@ def main(argv: list[str], prog: str) -> None:
                 account = store.switch(target["number"], expected=target["uid"])
             else:
                 account = store.switch(args.account)
+                skipped = [needs_sign_in(a.number) for a in store.skipped]
+                picked = {"warnings": [f"Skipped {name}" for name in skipped]} if skipped else {}
+                if not as_json:
+                    for name in skipped:
+                        print(f"{accent('Skipping')} {name}")
             running = daemon.running()
             restart = running and args.restart_daemon
             if running and not restart and not as_json and sys.stdin.isatty() and sys.stdout.isatty():
@@ -187,7 +192,7 @@ def main(argv: list[str], prog: str) -> None:
             label = "Selected on disk:" if running and not restart else "Switched to"
             print(f"{accent(label)} Codex Account-{account.number} ({account.label})")
             try:
-                print(text(snapshot(internal=True, reuse_s=REUSE_S if picked else 0)))
+                print(text(snapshot(internal=True, reuse_s=REUSE_S if args.strategy else 0)))
             except Exception:
                 # The switch has committed. Never report a failed repaint as a failed switch.
                 print(dimmed("  (usage display unavailable — run `cswap codex list` to retry)"))
