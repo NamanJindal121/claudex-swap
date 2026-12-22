@@ -36,6 +36,7 @@ from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
 from claude_swap.tui.data import ActionResult, SnapshotSource, format_duration, run_action
 from claude_swap.tui.modals import AddTokenModal, ConfirmModal, OutputModal, TokenForm
 from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT, INFO
+from claude_swap.tui.widgets import usage_label_width
 
 
 @contextmanager
@@ -657,8 +658,16 @@ class CswapApp(App):
 
     def codex_tag_shown(self, acc: AccountSnapshot) -> bool:
         """``tag_shown`` for a Codex card."""
-        emails = [codex_views.card(row).email for row in (self.codex_view or {}).get("accounts", [])]
+        emails = [card.email for card in self._codex_cards()]
         return bool(acc.org_name) and org_tag_shown(self.org_tag, acc.email, emails)
+
+    def _codex_cards(self) -> list[AccountSnapshot]:
+        return [codex_views.card(row) for row in (self.codex_view or {}).get("accounts", [])]
+
+    def usage_label_width(self) -> int:
+        """The label column of a page with a card for every account, Claude and Codex."""
+        accounts = self.snapshot.accounts if self.snapshot else ()
+        return usage_label_width([*accounts, *self._codex_cards()])
 
     # -- theme --------------------------------------------------------------
 
