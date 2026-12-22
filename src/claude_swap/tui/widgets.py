@@ -17,7 +17,7 @@ from textual.widgets import ListItem, Static
 from claude_swap import oauth, pace, subscription
 from claude_swap.codex import views as codex_views
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
-from claude_swap.models import AccountSnapshot, org_tag_shown
+from claude_swap.models import AccountSnapshot
 from claude_swap.usage_rows import quota_windows
 from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
@@ -479,13 +479,7 @@ class AccountsPanel(Static):
         palette = Palette.from_theme(app.current_theme)
         if codex:
             palette = palette.for_codex()
-        emails = [acc.email for acc in accounts]
-
-        def show_tag(acc: AccountSnapshot) -> bool:
-            if codex:
-                return bool(acc.org_name) and org_tag_shown(app.org_tag, acc.email, emails)
-            return app.tag_shown(acc)
-
+        show_tag = app.codex_tag_shown if codex else app.tag_shown
         now = time.time()
         panel_width = self.size.width or 80
         width = panel_width - 2
@@ -551,8 +545,7 @@ class AccountCard(Static):
         palette = Palette.from_theme(self.app.current_theme)
         if self._codex:
             palette = palette.for_codex()
-            emails = [row["email"] for row in (self.app.codex_view or {}).get("accounts", [])]
-            show_tag = bool(acc.org_name) and org_tag_shown(self.app.org_tag, acc.email, emails)
+            show_tag = self.app.codex_tag_shown(acc)
         else:
             show_tag = self.app.tag_shown(acc)
         return fitted_card_text(

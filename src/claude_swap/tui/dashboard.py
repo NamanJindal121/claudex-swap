@@ -11,7 +11,8 @@ account-targeted opens a context of its own:
   the same full cards but read-only: a live monitor. ``s`` arms selection
   (cursor appears on the first account to switch to), Enter switches and
   *stays watching*, Esc disarms.
-- "Remove account" nests into a submenu listing the accounts.
+- "Add", "Disable / enable" and "Remove account" nest into submenus, with a
+  heading per service when they cover Codex too.
 
 No global command palette: actions live where their context is.
 """
@@ -27,7 +28,8 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
-from claude_swap.models import AccountsSnapshot
+from claude_swap.codex import views as codex_views
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.tui.widgets import (
     AccountItem,
     AccountsPanel,
@@ -45,17 +47,12 @@ MenuEntries = list[tuple[str, str]]  # (label, action_id)
 
 _BACK = ("← back", "back")
 
-# The entries and titles that only act on Claude accounts, as worded while
-# Codex accounts are listed too.
-_CLAUDE_NAMES = {
-    "Auto-switch view": "Claude auto-switch view",
-    "Add account…": "Add Claude account…",
-    "Disable / enable account…": "Disable / enable Claude account…",
-    "Remove account…": "Remove Claude account…",
-    "add account": "add Claude account",
-    "disable / enable": "disable / enable Claude account",
-    "remove account": "remove Claude account",
-}
+
+def _show_heading(event: ListView.Highlighted) -> None:
+    """Scroll a service's heading into view along with its first entry."""
+    index = event.list_view.index
+    if index and isinstance(event.list_view.children[index - 1], ServiceHeading):
+        event.list_view.children[index - 1].scroll_visible(animate=False)
 
 
 class DashboardScreen(Screen):
@@ -95,16 +92,31 @@ class DashboardScreen(Screen):
         return action != "open_switch" or self.app.switch_targets != frozenset()
 
     def _update_menu(self) -> None:
-        """Fit the wording and the Switch entry to the accounts loaded so far."""
-        names = _CLAUDE_NAMES if self.app.codex_listed else {}
-        crumb = " › ".join(names.get(title, title) for title, _ in self._menu_stack)
-        self.query_one("#menu-title", Static).update(crumb)
+        """Fit the entries to the accounts loaded so far."""
         menu = self.query_one("#menu", ListView)
         for item in menu.query(MenuItem):
-            blocked = item.action_id == "switch" and self.app.switch_targets == frozenset()
-            item.show(names.get(item.label, item.label), "no other account" if blocked else None)
+            claude_only = item.action_id == "auto" and self.app.codex_listed
+            item.show("Claude auto-switch view" if claude_only else item.label,
+                      self._blocked(item.action_id))
         if menu.highlighted_child is None or menu.highlighted_child.disabled:
             menu.action_cursor_down()
+
+    def _blocked(self, action_id: str) -> str | None:
+        """Why an entry can't be chosen now, if it can't."""
+        rows = (self.app.codex_view or {}).get("accounts", [])
+        if action_id == "switch" and self.app.switch_targets == frozenset():
+            return "no other account"
+        if action_id == "add-codex-login" and any(row["active"] for row in rows):
+            return "already saved"
+        if action_id.startswith("remove:codex:"):
+            row = self.app.codex_row(action_id.removeprefix("remove:codex:"))
+            if row is None:
+                return "no longer listed"
+            if row["active"]:
+                return "in use, switch to another first"
+            if row["running"]:
+                return "open in `cswap codex run`, close it first"
+        return None
 
     # -- menu plumbing --------------------------------------------------------
 
@@ -122,41 +134,50 @@ class DashboardScreen(Screen):
             ("Quit", "quit"),
         ]
 
-    def _add_entries(self) -> MenuEntries:
-        return [
-            ("Sign in to another account…", "add-signin"),
-            ("From current Claude Code login", "add-login"),
-            ("From a setup-token / API key…", "add-token"),
-            _BACK,
-        ]
+    def _by_service(self, claude: MenuEntries, codex: MenuEntries) -> MenuEntries:
+        """All entries and a way back, under a heading per service if any are for Codex."""
+        if codex:
+            claude = [("Claude Code", "heading"), *claude] if claude else []
+            codex = [("Codex", "heading"), *codex]
+        return [*claude, *codex, _BACK]
 
-    def _remove_entries(self) -> MenuEntries:
+    def _add_entries(self) -> MenuEntries:
+        return self._by_service(
+            [
+                ("Sign in to another account…", "add-signin"),
+                ("From current Claude Code login", "add-login"),
+                ("From a setup-token / API key…", "add-token"),
+            ],
+            [
+                ("Sign in to another account…", "add-codex-signin"),
+                ("From current Codex login", "add-codex-login"),
+            ] if self.app.codex_offered else [],
+        )
+
+    def _account_entries(
+        self, action: str, label: Callable[[AccountSnapshot], str] = lambda acc: ""
+    ) -> MenuEntries:
+        """One row per account: its name, then ``label``."""
+
+        def name(acc: AccountSnapshot, tag: bool) -> str:
+            who = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
+            return f"{acc.number}  {who}" + (f"  [{acc.display_tag}]" if tag else "") + label(acc)
+
         snap = self.app.snapshot
-        entries: MenuEntries = [
-            (
-                f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
-                + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
-                f"remove:{acc.number}",
-            )
-            for acc in (snap.accounts if snap else ())
-        ]
-        entries.append(_BACK)
-        return entries
+        rows = (self.app.codex_view or {}).get("accounts", [])
+        cards = [codex_views.card(row) for row in rows]
+        return self._by_service(
+            [(name(acc, self.app.tag_shown(acc)), f"{action}:{acc.number}")
+             for acc in (snap.accounts if snap else ())],
+            [(name(acc, self.app.codex_tag_shown(acc)), f"{action}:codex:{row['uid']}")
+             for acc, row in zip(cards, rows)],
+        )
 
     def _disable_entries(self) -> MenuEntries:
-        """One row per account, labelled with its current state and the action
-        selecting it will take (enable a disabled one, disable an active one)."""
-        snap = self.app.snapshot
-        entries: MenuEntries = []
-        for acc in (snap.accounts if snap else ()):
-            name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
-            action = "→ enable" if acc.disabled else "→ disable"
-            state = "  (disabled)" if acc.disabled else ""
-            entries.append(
-                (f"{acc.number}  {name}{state}   {action}", f"disable:{acc.number}")
-            )
-        entries.append(_BACK)
-        return entries
+        """Each account's current state, and what selecting it does."""
+        return self._account_entries("disable", lambda acc: (
+            "  (disabled)   → enable" if acc.disabled else "   → disable"
+        ))
 
     def _theme_entries(self) -> MenuEntries:
         """dark / light / auto, with the active setting marked."""
@@ -179,14 +200,21 @@ class DashboardScreen(Screen):
 
     async def _render_menu(self) -> None:
         _title, entries = self._menu_stack[-1]
+        crumb = " › ".join(title for title, _ in self._menu_stack)
+        self.query_one("#menu-title", Static).update(crumb)
         menu = self.query_one("#menu", ListView)
         await menu.clear()
         await menu.extend(
-            MenuItem(label, action_id, muted=(action_id == "back"))
+            ServiceHeading(label, classes="codex" if label == "Codex" else None)
+            if action_id == "heading"
+            else MenuItem(label, action_id, muted=(action_id == "back"))
             for label, action_id in entries
         )
         menu.index = 0
         self._update_menu()
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        _show_heading(event)
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
@@ -202,6 +230,8 @@ class DashboardScreen(Screen):
             "add-signin": app.action_add_signin,
             "add-login": app.action_add_current,
             "add-token": app.action_add_token,
+            "add-codex-signin": app.action_add_codex_signin,
+            "add-codex-login": app.action_add_codex_current,
             "quit": app.exit,
         }
         if action_id == "back":
@@ -209,7 +239,9 @@ class DashboardScreen(Screen):
         elif action_id == "add-menu":
             await self._push_menu("add account", self._add_entries())
         elif action_id == "remove-menu":
-            await self._push_menu("remove account", self._remove_entries())
+            await self._push_menu("remove account", self._account_entries("remove"))
+        elif action_id.startswith("remove:codex:"):
+            app.confirm_remove_codex(action_id.removeprefix("remove:codex:"))
         elif action_id.startswith("remove:"):
             number = action_id.split(":", 1)[1]
             snap = app.snapshot
@@ -227,6 +259,9 @@ class DashboardScreen(Screen):
             await self._pop_menu()
         elif action_id == "disable-menu":
             await self._push_menu("disable / enable", self._disable_entries())
+        elif action_id.startswith("disable:codex:"):
+            app.do_toggle_disabled_codex(action_id.removeprefix("disable:codex:"))
+            await self._pop_menu()
         elif action_id.startswith("disable:"):
             number = action_id.split(":", 1)[1]
             app.do_toggle_disabled(number)
@@ -331,10 +366,7 @@ class AccountListScreen(Screen):
         return next((i for i in accounts if self._numbers[i] in targets), accounts[0])
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
-        """Scroll a service's heading into view along with its first card."""
-        index = event.list_view.index
-        if index and isinstance(event.list_view.children[index - 1], ServiceHeading):
-            event.list_view.children[index - 1].scroll_visible(animate=False)
+        _show_heading(event)
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""

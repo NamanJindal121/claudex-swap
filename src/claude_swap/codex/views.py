@@ -108,6 +108,7 @@ def snapshot(*, status: bool = False, cache: dict | None = None, full: bool = Fa
                 row = account_info(account)
                 if internal:
                     row["uid"] = account.uid
+                    row["running"] = store.is_running(account.uid)
                 row["active"] = active
                 row["usage"] = {"state": "unavailable"}
                 result["accounts"].append(row)

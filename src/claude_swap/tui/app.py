@@ -9,7 +9,9 @@ loop never touches file locks, keychain subprocesses, or the network.
 from __future__ import annotations
 
 import re
+import shutil
 import signal
+import subprocess
 import time
 from contextlib import contextmanager
 from dataclasses import replace
@@ -170,11 +172,19 @@ class CswapApp(App):
     def codex_listed(self) -> bool:
         return bool((self.codex_view or {}).get("accounts"))
 
+    @property
+    def codex_offered(self) -> bool:
+        """Whether Codex accounts can be added: some are listed, or Codex is installed."""
+        return self.codex_listed or (self._include_codex and shutil.which("codex") is not None)
+
+    def codex_row(self, uid: str) -> dict | None:
+        return next((r for r in (self.codex_view or {}).get("accounts", []) if r["uid"] == uid), None)
+
     def name_claude(self, text: str) -> str:
         """Say "Claude account" in ``text`` while Codex accounts are listed too."""
         if not self.codex_listed:
             return text
-        return re.sub(r"\b(?=[Aa]ccount([- ?]|$))", "Claude ", text, count=1)
+        return re.sub(r"(?<!Codex )\b(?=[Aa]ccount([- ?]|$))", "Claude ", text, count=1)
 
     def _update_switch_targets(self) -> None:
         snap, view = self.snapshot, self.codex_view or {}
@@ -420,6 +430,39 @@ class CswapApp(App):
             partial(self.switcher.set_account_disabled, number, target),
         )
 
+    def do_toggle_disabled_codex(self, uid: str) -> None:
+        row = self.codex_row(uid)
+        if row is None:
+            return
+        verb = "enable" if row["disabled"] else "disable"
+
+        def toggle():
+            account = Store().edit(row["number"], verb, expected=uid)
+            print(f"{verb.capitalize()}d Codex Account-{account.number} ({account.label}).")
+
+        self._start_action(f"{verb.capitalize()} Codex account {row['number']}", toggle)
+
+    def confirm_remove_codex(self, uid: str) -> None:
+        row = self.codex_row(uid)
+        if row is None:
+            return
+
+        def remove():
+            account = Store().edit(row["number"], "remove", expected=uid)
+            print(f"Removed Codex Account-{account.number} ({account.label}).")
+
+        label = f"Remove Codex account {row['number']}"
+        self.push_screen(
+            ConfirmModal(
+                f"{label} ({row['label']})?\n\n"
+                "Its saved login is deleted, but access is not revoked. Its "
+                "conversations are kept.",
+                title="Remove Codex account",
+                yes_label="Remove",
+            ),
+            lambda confirmed: self._start_action(label, remove) if confirmed else None,
+        )
+
     def confirm_remove(self, number: str, email: str) -> None:
         desktop_note = self.switcher.desktop_removal_note(number)
         self.push_screen(
@@ -474,29 +517,74 @@ class CswapApp(App):
         )
 
     def _on_signin_confirm(self, confirmed: bool | None) -> None:
-        """Hand the terminal to ``cswap login`` and show what it reported.
+        if confirmed:
+            self._sign_in(
+                self.name_claude("Sign in to another account"),
+                self.switcher.login_account, "cswap login",
+            )
 
-        The one action that blocks the UI loop, on purpose: Claude Code's
+    def _sign_in(self, label: str, sign_in, command: str) -> None:
+        """Hand the terminal to ``sign_in`` and show what it reported.
+
+        The one action that blocks the UI loop, on purpose: the service's
         sign-in is a terminal prompt, so the app is suspended until it
         returns. ``run_action`` captures what cswap prints for the result
         modal; the sign-in itself is a child process and writes to the
         terminal directly.
         """
-        if not confirmed:
-            return
         if self.busy:
             self.notify("Another action is still running", severity="warning")
             return
         try:
             with self.suspend(), _ctrl_c_interrupts():
-                result = run_action(self.switcher.login_account)
+                result = run_action(sign_in)
         except SuspendNotSupported:
             self.notify(
-                "This terminal cannot be handed over. Run: cswap login",
+                f"This terminal cannot be handed over. Run: {command}",
                 severity="warning",
             )
             return
-        self._action_done(self.name_claude("Sign in to another account"), result, True)
+        self._action_done(label, result, True)
+
+    def action_add_codex_current(self) -> None:
+        def add():
+            account = Store().add()
+            print(f"Saved Codex Account-{account.number} ({account.label}).")
+
+        self.push_screen(
+            ConfirmModal(
+                "Save the login Codex is using now as a managed account?",
+                title="Add Codex account",
+                yes_label="Add",
+            ),
+            lambda confirmed: self._start_action("Add current Codex login", add) if confirmed else None,
+        )
+
+    def action_add_codex_signin(self) -> None:
+        def sign_in():
+            try:
+                account = Store().login(None, "", None, None)
+            except KeyboardInterrupt:
+                print("Sign-in cancelled. Nothing was changed.")
+                return
+            except (OSError, subprocess.SubprocessError):
+                raise codex.CodexError("Cannot run Codex. Check that it is installed.") from None
+            print(f"Saved Codex Account-{account.number} ({account.label}). Switch to it to use it.")
+
+        self.push_screen(
+            ConfirmModal(
+                "Sign in to another account through Codex?\n\n"
+                "The dashboard steps aside while Codex signs in through your "
+                "browser. The account you are using stays active.\n\n"
+                "Without a browser on this machine, run "
+                "`cswap codex login --device-auth` instead.",
+                title="Add Codex account",
+                yes_label="Sign in",
+            ),
+            lambda confirmed: self._sign_in(
+                "Sign in to another Codex account", sign_in, "cswap codex login",
+            ) if confirmed else None,
+        )
 
     def action_add_token(self) -> None:
         self.push_screen(AddTokenModal(), self._on_token_form)
@@ -558,6 +646,11 @@ class CswapApp(App):
         """Whether ``ui.orgTag`` draws ``acc``'s org tag in any TUI account view."""
         accounts = self.snapshot.accounts if self.snapshot else ()
         return org_tag_shown(self.org_tag, acc.email, [a.email for a in accounts])
+
+    def codex_tag_shown(self, acc: AccountSnapshot) -> bool:
+        """``tag_shown`` for a Codex card."""
+        emails = [codex_views.card(row).email for row in (self.codex_view or {}).get("accounts", [])]
+        return bool(acc.org_name) and org_tag_shown(self.org_tag, acc.email, emails)
 
     # -- theme --------------------------------------------------------------
 

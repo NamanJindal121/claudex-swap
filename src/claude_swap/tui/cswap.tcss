@@ -65,14 +65,15 @@ Screen {
     border-left: thick $info;
 }
 
-#accounts ServiceHeading {
-    margin: 2 0 0 0;
+ServiceHeading {
+    margin: 1 0 0 0;
     color: $primary;
     text-style: bold;
 }
 
-#accounts ServiceHeading:first-child { margin: 0; }
-#accounts ServiceHeading.codex { color: $info; }
+#accounts ServiceHeading { margin: 2 0 0 0; }
+#menu ServiceHeading:first-child, #accounts ServiceHeading:first-child { margin: 0; }
+ServiceHeading.codex { color: $info; }
 
 #accounts ListItem.flash {
     background: $panel;
