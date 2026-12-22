@@ -478,9 +478,30 @@ class CswapApp(App):
             self.call_from_thread(self._show_proxy, proxy.Answer("ok", there))
             name = only["email"] if only else codex_views.proxy_name(Store(), there.current)
             print(f"The proxy {'now' if switched else 'already'} uses {name}.")
+            if note := codex_views.moves_on_note(there):
+                self.call_from_thread(self.notify, note, severity="warning")
 
         if row or only:
             self._start_action("Switch the proxy", switch)
+
+    def do_set_proxy_auto(self, on: bool) -> None:
+        """Turn the proxy's own automatic switching on or off."""
+        def change():
+            remote = proxy.load(Store().root)
+            if not remote:
+                raise CodexError(proxy.NOT_SET_UP)
+            try:
+                there, _ = remote.set_auto(on)
+            except proxy.ProxyError as exc:
+                if not exc.sent:
+                    raise
+                self.call_from_thread(self._show_proxy, proxy.UNCERTAIN)
+                self.call_from_thread(self.notify, str(exc), severity="warning")
+                return
+            self.call_from_thread(self._show_proxy, proxy.Answer("ok", there))
+            print(f"Automatic switching on the proxy is now {'on' if on else 'off'}.")
+
+        self._start_action("Automatic switching on the proxy", change)
 
     def _show_proxy(self, answer: proxy.Answer) -> None:
         """Repaint immediately, without waiting for the next usage check."""

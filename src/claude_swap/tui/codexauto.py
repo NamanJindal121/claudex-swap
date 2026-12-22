@@ -1,7 +1,9 @@
-"""The Codex half of the auto-switch screen: its engine, mode badge and next accounts.
+"""The Codex half of the auto-switch screen: its engine, mode badge and next accounts,
+and the switch for a proxy's own automatic switching.
 
 Like Claude's half it opens in dry-run, goes live only when confirmed, and stops
-when the screen is left. The screen owns the settings and the event log.
+when the screen is left. The screen owns the settings and the event log. The proxy's
+switch is different: it is saved on the proxy and stays as it is.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Static
 
 from claude_swap.autoswitch import AutoSwitchEvent
+from claude_swap.codex import proxy
 from claude_swap.codex.auto import CodexAutoSwitch
 from claude_swap.codex.choose import unusable
 from claude_swap.codex.views import card, limits, signed_out
@@ -107,3 +110,53 @@ class CodexAuto(Vertical):
         self.screen._log_event(event, "Codex: ")
         if event.kind in ("switch", "waiting", "notice"):
             self.app.request_refresh()
+
+
+_PROXY_ON = """Let the proxy switch by itself? When the ChatGPT account it uses is at \
+its limit, signed out or disabled, it moves on to another one.
+
+This is a setting on the proxy. It is for everyone who uses the proxy, and stays \
+on when you leave this page or close cswap, until it is turned off."""
+
+
+class ProxyAuto(Vertical):
+    """Hidden without a proxy."""
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="proxy-title-row"):
+            yield Static(id="proxy-badge")
+            yield Static("Proxy auto-switch · a setting on the proxy, stays when you leave", id="proxy-summary")
+        yield Static(id="proxy-text", markup=False)
+
+    def on_mount(self) -> None:
+        self.watch(self.app, "codex_view", self._show)
+
+    def _show(self, view: dict | None) -> None:
+        self.display = self.app.proxy_set_up
+        if not self.display:
+            return
+        on = view["proxy"]["auto"]
+        badge = self.query_one("#proxy-badge", Static)
+        badge.update({True: " ON ", False: " OFF ", None: " ? "}[on])
+        badge.set_classes("live" if on else "dry")
+        text = self.query_one("#proxy-text", Static)
+        text.update(note := self._problem(view) or view["proxyAuto"])
+        text.display = bool(note)
+
+    @staticmethod
+    def _problem(view: dict) -> str:
+        """Why the setting can't be shown or changed now."""
+        if view["proxy"]["state"] != "ok":
+            return view["proxyNote"]
+        return proxy.TOO_OLD if view["proxy"]["auto"] is None else ""
+
+    def toggle(self) -> None:
+        view = self.app.codex_view
+        if problem := self._problem(view):
+            self.app.notify(problem, severity="warning")
+        elif view["proxy"]["auto"]:
+            self.app.do_set_proxy_auto(False)
+        else:
+            self.app.push_screen(
+                ConfirmModal(_PROXY_ON, title="Automatic switching on the proxy", yes_label="Turn on"),
+                lambda confirmed: self.app.do_set_proxy_auto(True) if confirmed else None)

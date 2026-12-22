@@ -1,5 +1,6 @@
 """The ChatGPT account a CLIProxyAPI proxy uses, read and changed through its
-``account-switch`` plugin (https://github.com/router-for-me/CLIProxyAPI).
+``account-switch`` plugin (https://github.com/router-for-me/CLIProxyAPI). The
+plugin can also switch by itself. cswap only turns that on or off and shows it.
 
 The proxy has logins of its own. None is copied to or from it: a refresh token
 works only once. Its address and key are kept in .cswap/proxy.json, private
@@ -35,6 +36,7 @@ _PATIENT_S = 15.0  # for a command that is only about the proxy
 # The dashboard redraws every few seconds and shows the last answer this long.
 _REUSE_S = 30.0
 NOT_SET_UP = "No proxy is set up. Run: cswap codex proxy --setup <address>"
+TOO_OLD = "The proxy's account-switch plugin can't switch by itself. Update it to v0.2.0 or newer."
 _NOTES = {
     "unreachable": "The proxy can't be reached, so the account it uses isn't shown.",
     "refused": "The proxy refused its key. Set it up again: cswap codex proxy --setup <address>",
@@ -72,9 +74,27 @@ class ProxyAccount:
 
 
 @dataclass(frozen=True)
+class Move:
+    """The proxy's last automatic switch. Its logins may have been removed since."""
+
+    source: str
+    target: str
+    at: str
+    reason: str
+
+    @classmethod
+    def parse(cls, row: object) -> Move | None:
+        if not isinstance(row, dict):
+            return None
+        return cls(*(_shown(row.get(name)) for name in ("from", "to", "at", "reason")))
+
+
+@dataclass(frozen=True)
 class Accounts:
     selected: str | None
     accounts: tuple[ProxyAccount, ...]
+    auto: bool | None = None  # whether the proxy switches by itself. None: its plugin can't
+    last_move: Move | None = None
 
     @classmethod
     def parse(cls, doc: dict) -> Accounts:
@@ -89,12 +109,19 @@ class Accounts:
             raise ValueError
         if doc["selected"] is not None and doc["selected"] not in ids:
             raise ValueError
-        return cls(doc["selected"], accounts)
+        auto = doc.get("auto")
+        return cls(doc["selected"], accounts, auto if isinstance(auto, bool) else None,
+                   Move.parse(doc.get("lastAutoSwitch")))
 
     @property
     def current(self) -> ProxyAccount:
         """The selected login after a confirmed switch."""
         return next(a for a in self.accounts if a.id == self.selected)
+
+    @property
+    def moves_on(self) -> bool:
+        """Whether the proxy's next request makes it leave the selected login."""
+        return bool(self.auto and self.selected) and self.current.status in ("limited", "signed-out", "disabled")
 
     def find(self, email: str | None, workspace: str | None) -> ProxyAccount | None:
         """The proxy's login for cswap's account. Of two, the one in use."""
@@ -170,10 +197,12 @@ class Proxy:
             raise ProxyError(_NOTES["refused"], "refused")
         if 300 <= status < 400:
             raise ProxyError("The proxy sends requests on to another address. Set up that one instead.")
-        if path.startswith("select?") and (status == 408 or status >= 500):
-            raise ProxyError("The proxy did not confirm the selection.", sent=True)
+        if path != "accounts" and (status == 408 or status >= 500):
+            raise ProxyError("The proxy did not confirm the change.", sent=True)
         if status != 200:
             said = _shown(doc.get("error")) if isinstance(doc, dict) else ""
+            if status == 404 and path.startswith("auto?"):
+                raise ProxyError(TOO_OLD)
             if said:
                 raise ProxyError(f"The proxy answered: {said.replace(self.key, '…')}")
             if status == 404:
@@ -182,7 +211,8 @@ class Proxy:
         try:
             accounts = Accounts.parse(doc)
             # A misconfigured endpoint might echo its Authorization header.
-            if any(self.key in value for a in accounts.accounts for value in vars(a).values()):
+            shown = [*accounts.accounts, *([accounts.last_move] if accounts.last_move else [])]
+            if any(self.key in value for part in shown for value in vars(part).values()):
                 raise ValueError
             return accounts
         except (AttributeError, KeyError, TypeError, ValueError):
@@ -195,30 +225,51 @@ class Proxy:
     def use(self, pick: Callable[[Accounts], ProxyAccount]) -> tuple[Accounts, bool]:
         """Switch the proxy to the account ``pick`` finds among its accounts, and
         say whether that changed anything."""
-        try:
-            accounts = self.accounts()
-        except ProxyError as exc:
-            # Only the request below can change the selection.
-            raise ProxyError(str(exc), exc.state) from None
+        accounts = self._before_change()
         account = pick(accounts)
         if account.id == accounts.selected:
             _remember(self, Answer("ok", accounts), time.monotonic())
             return accounts, False
-        try:
-            accounts = self._accounts(f"select?account={quote(account.id, safe='')}", _PATIENT_S)
-        except ProxyError as exc:
-            if exc.sent:
-                _remember(self, UNCERTAIN, time.monotonic())
-                raise ProxyError("The proxy didn't confirm the switch. See what it uses now: "
-                                 "cswap codex proxy", sent=True) from None
-            raise
-        _remember(self, Answer("ok", accounts), time.monotonic())
+        accounts = self._change(f"select?account={quote(account.id, safe='')}",
+                                "the switch. See what it uses now")
         if accounts.selected != account.id or not any(
             a.id == account.id and (a.email, a.workspace) == (account.email, account.workspace)
             for a in accounts.accounts
         ):
             raise ProxyError("The proxy didn't switch.")
         return accounts, True
+
+    def set_auto(self, on: bool) -> tuple[Accounts, bool]:
+        """Turn the proxy's own switching on or off, and say whether that changed
+        anything. The proxy saves it, for everyone who uses it."""
+        accounts = self._before_change()
+        if accounts.auto is None:
+            raise ProxyError(TOO_OLD)
+        if accounts.auto == on:
+            _remember(self, Answer("ok", accounts), time.monotonic())
+            return accounts, False
+        accounts = self._change(f"auto?enabled={'true' if on else 'false'}",
+                                "the change. See whether it was made")
+        if accounts.auto != on:
+            raise ProxyError("The proxy didn't change its automatic switching.")
+        return accounts, True
+
+    def _before_change(self) -> Accounts:
+        try:
+            return self.accounts()
+        except ProxyError as exc:
+            raise ProxyError(str(exc), exc.state) from None  # nothing was sent that changes anything
+
+    def _change(self, path: str, what: str) -> Accounts:
+        try:
+            accounts = self._accounts(path, _PATIENT_S)
+        except ProxyError as exc:
+            if exc.sent:
+                _remember(self, UNCERTAIN, time.monotonic())
+                raise ProxyError(f"The proxy didn't confirm {what}: cswap codex proxy", sent=True) from None
+            raise
+        _remember(self, Answer("ok", accounts), time.monotonic())
+        return accounts
 
 
 def _file(root: Path) -> Path:

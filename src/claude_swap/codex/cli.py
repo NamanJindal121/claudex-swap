@@ -19,7 +19,10 @@ from claude_swap.settings import AUTOSWITCH_STRATEGIES, load_settings, merged_wi
 from . import CodexError, daemon, proxy
 from .choose import STRATEGIES, choose
 from .store import Store, needs_sign_in
-from .views import ACCOUNT_KEYS, REUSE_S, account_info, bar_blocks, proxy_name, proxy_text, snapshot, text
+from .views import (
+    ACCOUNT_KEYS, REUSE_S, account_info, bar_blocks, moves_on_note, proxy_auto_help, proxy_name,
+    proxy_text, snapshot, text,
+)
 
 
 def select_provider(argv: list[str]) -> tuple[str | None, list[str]]:
@@ -123,6 +126,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     remote.add_argument("--setup", metavar="ADDRESS",
                         help="save the proxy's address and key; reads the key from stdin or a hidden prompt")
     remote.add_argument("--off", action="store_true", help="forget the proxy's address and key")
+    remote.add_argument("--auto", choices=("on", "off"),
+                        help="let the proxy switch by itself when its account hits a limit; saved on the proxy")
     run = commands.add_parser("run", help="run an inactive login in an isolated Codex home")
     run.add_argument("account")
     run.add_argument("args", nargs=argparse.REMAINDER)
@@ -232,6 +237,14 @@ def _proxy(store: Store, args: argparse.Namespace) -> None:
             there, switched = found.use(lambda there: _find_on_proxy(store, there, args.account))
             label = "The proxy now uses" if switched else "The proxy already uses"
             print(f"{accent(label)} {proxy_name(store, there.current)}")
+            if note := moves_on_note(there):
+                print(yellowed(note))
+            return
+        if args.auto:
+            on = args.auto == "on"
+            there, changed = found.set_auto(on)
+            print(f"{accent('Automatic switching on the proxy is ' + ('now' if changed else 'already'))} {args.auto}")
+            print(dimmed(proxy_auto_help(there)))
             return
         there = found.accounts()
     print(proxy_text(store, there))
@@ -263,8 +276,8 @@ def main(argv: list[str], prog: str) -> None:
         if getattr(args, "account", None) == "":
             parser.error("account must not be empty")
         if verb == "proxy":
-            if (args.setup is not None) + args.off + bool(args.account) > 1:
-                parser.error("choose an account, --setup or --off")
+            if (args.setup is not None) + args.off + bool(args.account) + bool(args.auto) > 1:
+                parser.error("choose an account, --setup, --auto or --off")
             _proxy(store, args)
             return
         if verb == "run":

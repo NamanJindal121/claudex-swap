@@ -20,6 +20,9 @@ from tests.test_codex import invoke, pair, store, used  # noqa: F401
 from tests.test_tui import FakeSwitcher, make_account, make_app, settle, toasts
 
 
+NO_AUTO = {"auto": None, "lastAutoSwitch": None}  # a plugin older than v0.2.0, or no answer
+
+
 class PluginStandIn:
     """Answers on this machine as the ``account-switch`` plugin of a CLIProxyAPI
     proxy, for made-up accounts."""
@@ -29,6 +32,8 @@ class PluginStandIn:
     def __init__(self) -> None:
         self.accounts: list[dict] = []
         self.selected: str | None = None
+        self.auto: bool | None = None  # None: an older plugin, without the route and the fields
+        self.last_move: dict | None = None
         self.requests: list[tuple[str, str | None]] = []  # path and Authorization
         self.reply: tuple[int, dict, bytes] | None = None  # status, headers and body for every request
         self.hold: threading.Event | None = None  # answers wait for it
@@ -54,7 +59,7 @@ class PluginStandIn:
 
     def answer(self, request) -> None:
         self.requests.append((request.path, request.headers.get("Authorization")))
-        selected = self.selected
+        selected, auto = self.selected, self.auto
         hold = self.hold
         self.received.set()
         if hold:
@@ -79,8 +84,15 @@ class PluginStandIn:
                 elif self.after_switch == "disconnect":
                     request.close_connection = True
                     return
+        elif action.startswith("auto") and self.auto is None:
+            status, body = 404, b""
+        elif action.startswith("auto"):
+            auto = self.auto = action == "auto?enabled=true"
+            if self.after_switch == "5xx":
+                status, body = 503, b'{"error":"unavailable"}'
         if body is None:
-            body = json.dumps({"schemaVersion": 1, "selected": selected, "accounts": self.accounts}).encode()
+            more = {} if auto is None else {"auto": auto, "lastAutoSwitch": self.last_move}
+            body = json.dumps({"schemaVersion": 1, "selected": selected, "accounts": self.accounts, **more}).encode()
         with contextlib.suppress(OSError):  # the client may have stopped waiting
             request.send_response(status)
             for name, value in {"Content-Length": str(len(body)), **headers}.items():
@@ -190,7 +202,7 @@ def test_setup_refuses_addresses_the_key_is_not_safe_with(store, monkeypatch, ca
 def test_list_marks_the_account_the_proxy_uses(store, set_up):
     set_up.add("x", "three", "other@example.test")
     view = views.snapshot()
-    assert view["proxy"] == {"state": "ok", "selected": "2", "selectedOnlyOnProxy": False}
+    assert view["proxy"] == {"state": "ok", "selected": "2", "selectedOnlyOnProxy": False, **NO_AUTO}
     assert marks() == [(True, False), (True, True)]
     assert not {"proxyNote", "proxyOnly"} & set(view)
     lines = views.text(views.snapshot(internal=True)).splitlines()
@@ -200,7 +212,7 @@ def test_list_marks_the_account_the_proxy_uses(store, set_up):
     ]
     set_up.selected = "x"
     view = views.snapshot()
-    assert view["proxy"] == {"state": "ok", "selected": None, "selectedOnlyOnProxy": True}
+    assert view["proxy"] == {"state": "ok", "selected": None, "selectedOnlyOnProxy": True, **NO_AUTO}
     assert marks() == [(True, False), (True, False)]
     assert "  -: other@example.test (proxy)" in views.text(views.snapshot(internal=True))
 
@@ -275,7 +287,7 @@ def test_a_web_proxy_never_sees_a_request_to_this_machine(set_up, monkeypatch):
 def test_other_answers_are_named(set_up, monkeypatch, capsys, reply, says):
     set_up.reply = reply
     assert says in run(monkeypatch, capsys, fails=True)
-    assert views.snapshot()["proxy"] == {"state": "unreachable", "selected": None, "selectedOnlyOnProxy": False}
+    assert views.snapshot()["proxy"] == {"state": "unreachable", "selected": None, "selectedOnlyOnProxy": False, **NO_AUTO}
 
 
 @pytest.mark.parametrize("problem, state, note", [
@@ -291,7 +303,7 @@ def test_a_list_says_in_one_line_why_the_mark_is_missing(store, set_up, problem,
     else:
         (store.root / "proxy.json").write_text("{")
     view = views.snapshot()
-    assert view["proxy"] == {"state": state, "selected": None, "selectedOnlyOnProxy": False}
+    assert view["proxy"] == {"state": state, "selected": None, "selectedOnlyOnProxy": False, **NO_AUTO}
     assert marks() == [(None, None)] * 2
     lines = views.text(views.snapshot(internal=True)).splitlines()
     assert [note in line for line in lines].count(True) == 1 and "(proxy)" not in "".join(lines)
@@ -360,7 +372,151 @@ def test_only_one_thing_at_a_time(store, monkeypatch, args):
     assert stop.value.code == 2
 
 
+# --- the proxy's own switching -------------------------------------------------
+
+
+def test_automatic_switching_is_turned_on_and_off(store, set_up, monkeypatch, capsys):
+    set_up.auto = False
+    login = (store.home / "auth.json").read_bytes()
+    assert "Automatic switching on the proxy is off" in run(monkeypatch, capsys)
+    out = run(monkeypatch, capsys, "--auto", "on")
+    assert "is now on" in out and "until you turn it off" in out and set_up.auto is True
+    del set_up.requests[:]
+    assert "is already on" in run(monkeypatch, capsys, "--auto", "on")
+    assert [path.rpartition("/")[2] for path, _ in set_up.requests] == ["accounts"]
+    assert "is now off" in run(monkeypatch, capsys, "--auto", "off") and set_up.auto is False
+    assert (store.home / "auth.json").read_bytes() == login
+
+
+def test_automatic_switching_needs_a_proxy_and_a_new_plugin(store, set_up, monkeypatch, capsys):
+    assert "Update it to v0.2.0" in run(monkeypatch, capsys, "--auto", "on", fails=True)
+    assert "Update it to v0.2.0" in run(monkeypatch, capsys)
+    assert not any("auto?" in path for path, _ in set_up.requests)
+    # The list doesn't repeat it every time.
+    assert "v0.2.0" not in views.text(views.snapshot(internal=True))
+    proxy.forget(store.root)
+    assert "No proxy is set up" in run(monkeypatch, capsys, "--auto", "on", fails=True)
+
+
+def test_an_unconfirmed_change_is_not_called_done(set_up, monkeypatch, capsys):
+    set_up.auto, set_up.after_switch = False, "5xx"
+    assert "didn't confirm the change" in run(monkeypatch, capsys, "--auto", "on", fails=True)
+    assert "is on" in run(monkeypatch, capsys)
+
+
+MOVE = {"from": "a", "to": "b", "at": "2026-12-01T10:00:00Z", "reason": "limited"}
+
+
+@pytest.mark.parametrize("move, says, numbers", [
+    (MOVE, "It moved from personal, which was at its limit, to office at Dec 1 ", ("1", "2")),
+    (MOVE | {"reason": "signed-out"}, "which was signed out", ("1", "2")),
+    (MOVE | {"from": "gone"}, "moved from a login that was removed, which was at its limit, to office", (None, "2")),
+    (MOVE | {"at": None, "reason": "new"}, "It moved from personal to office", ("1", "2")),
+])
+def test_the_last_automatic_move_is_shown(set_up, monkeypatch, capsys, move, says, numbers):
+    set_up.auto, set_up.last_move = True, move
+    view = views.snapshot(internal=True)
+    shown = view["proxy"]["lastAutoSwitch"]
+    assert view["proxy"]["auto"] is True and (shown["from"], shown["to"]) == numbers
+    assert (shown["at"], shown["reason"]) == (move["at"], move["reason"])
+    assert says in views.text(view) and says in run(monkeypatch, capsys)
+    # A choice made since then has nothing to do with it.
+    set_up.selected = "a"
+    assert "moved from" not in run(monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("move", ["x", {}, {"from": 3, "to": ["b"], "at": {}, "reason": "\x1b[31m"}])
+def test_an_odd_move_does_not_hide_the_accounts(set_up, move):
+    set_up.auto, set_up.last_move = True, move
+    view = views.snapshot(internal=True)
+    assert view["proxy"]["state"] == "ok" and view["proxy"]["selected"] == "2"
+    assert "\x1b[31m" not in json.dumps(view["proxy"]) and "moved from" not in view["proxyAuto"]
+
+
+def test_automatic_switching_waits_for_a_first_choice(set_up, monkeypatch, capsys):
+    set_up.auto, set_up.selected = False, None
+    assert "does nothing until you choose an account" in run(monkeypatch, capsys, "--auto", "on")
+    assert "does nothing until you choose an account" in run(monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("auto, status, warns", [
+    (True, "limited", "at its limit"), (True, "signed-out", "signed out"), (True, "disabled", "is disabled"),
+    (True, "paused", None), (True, "ok", None), (False, "limited", None),
+])
+def test_choosing_an_account_the_proxy_will_leave_again(set_up, monkeypatch, capsys, auto, status, warns):
+    set_up.auto = auto
+    set_up.accounts[0]["status"] = status
+    out = run(monkeypatch, capsys, "1")
+    assert "now uses Codex Account-1" in out
+    assert ("moves on with its next request" in out) == bool(warns) and (warns or "") in out
+
+
+def test_a_paused_login_is_not_called_limited(set_up, monkeypatch, capsys):
+    set_up.accounts[1].update(status="paused", retryAt="2099-01-01T00:00:00Z")
+    out = run(monkeypatch, capsys)
+    assert "paused after an error until" in out and "limit" not in out
+
+
 # --- dashboard ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_auto_switch_page_controls_the_proxy(store, set_up, tmp_path, monkeypatch):
+    from textual.widgets import Static
+
+    monkeypatch.setattr("claude_swap.tui.autoview.AutoSwitchEngine", Mock())
+    monkeypatch.setattr("claude_swap.tui.codexauto.CodexAutoSwitch", Mock())
+    set_up.auto, set_up.last_move = False, MOVE
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+
+    def said(selector):
+        return str(app.screen.query_one(selector, Static).render())
+
+    async with app.run_test(size=(110, 50)) as pilot:
+        await settle(pilot)
+        assert "Automatic switching" not in said("#accounts-panel")
+        await pilot.press("g")
+        await settle(pilot)
+        assert said("#proxy-badge").strip() == "OFF" and "stays when you leave" in said("#proxy-summary")
+        await pilot.press("p")
+        await pilot.pause()
+        assert "stays on when you leave this page" in said(".modal-body")
+        await pilot.press("n")
+        await settle(pilot)
+        assert set_up.auto is False
+        await pilot.press("p", "y")
+        await settle(pilot)
+        await settle(pilot)
+        assert set_up.auto is True and said("#proxy-badge").strip() == "ON"
+        assert said("#proxy-text").startswith("It moved from personal")
+        await pilot.press("escape")
+        await settle(pilot)
+        assert set_up.auto is True and "Automatic switching on the proxy is on" in said("#accounts-panel")
+        await pilot.press("g")
+        await settle(pilot)
+        await pilot.press("p")
+        await settle(pilot)
+        await settle(pilot)
+        assert set_up.auto is False and said("#proxy-badge").strip() == "OFF"
+        set_up.auto = None
+        app.request_refresh(full=True)
+        await settle(pilot)
+        await pilot.press("p")
+        await settle(pilot)
+        assert "Update it to v0.2.0" in said("#proxy-text") and "v0.2.0" in toasts(app)[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_the_auto_switch_page_has_no_proxy_row_without_one(store, pair, tmp_path, monkeypatch):
+    monkeypatch.setattr("claude_swap.tui.autoview.AutoSwitchEngine", Mock())
+    monkeypatch.setattr("claude_swap.tui.codexauto.CodexAutoSwitch", Mock())
+    monkeypatch.setattr(views, "fetch_usage", lambda login: used(10, 20))
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(110, 50)) as pilot:
+        await settle(pilot)
+        await pilot.press("g")
+        await settle(pilot)
+        assert not app.screen.query_one("#proxy-auto").display and "p" not in app.screen.active_bindings
 
 
 def shown(app):
@@ -497,7 +653,7 @@ def test_proxy_without_local_logins(store, plugin, monkeypatch, capsys):
     typed(monkeypatch, plugin.KEY)
     run(monkeypatch, capsys, "--setup", plugin.address)
     assert configured()
-    assert views.snapshot()["proxy"] == {"state": "ok", "selected": None, "selectedOnlyOnProxy": False}
+    assert views.snapshot()["proxy"] == {"state": "ok", "selected": None, "selectedOnlyOnProxy": False, **NO_AUTO}
     assert "personal@example.org" in views.text(views.snapshot(internal=True))
     assert "now uses" in run(monkeypatch, capsys, "personal@example.org")
     assert views.snapshot()["proxy"]["selectedOnlyOnProxy"]
