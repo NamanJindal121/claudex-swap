@@ -245,6 +245,10 @@ ERROR_NOTES = {
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
     ),
+    "login-unsaved": (
+        "its renewed login could not be saved — check the disk space, or "
+        "unlock the keychain"
+    ),
     "live-login": (
         "the live login is this account's, so Claude Code renews it — "
         "switch to this account to realign"
@@ -3012,6 +3016,15 @@ class ClaudeAccountSwitcher:
                         "deferring the refresh.", account_num, exc_info=True,
                     )
                     return oauth.RefreshOutcome(None, "stash-unreadable")
+                except Exception:
+                    # Only the write is left to fail: the scan answers an
+                    # unreadable manifest or entry with CredentialReadError.
+                    self._logger.warning(
+                        "Account %s's renewed login could not be saved again; "
+                        "keeping it for the next pass.",
+                        account_num, exc_info=True,
+                    )
+                    return oauth.RefreshOutcome(None, "login-unsaved")
                 if adopted_creds is not None:
                     current = adopted_creds
                 if not current:
@@ -3386,6 +3399,17 @@ class ClaudeAccountSwitcher:
                 "the next pass (`cswap unclaimed --purge` drops it by hand).",
                 account_num, entry_id, exc_info=True,
             )
+
+    def _delete_unsaved_logins(self, account_num: str) -> None:
+        """Delete the renewed logins an account leaves in the stash.
+
+        Only the consume gate records a ``consumedFp``. The other entries
+        with this slot's number hold a live login that belongs to someone
+        else (:meth:`_stash_live_credential`), so they stay.
+        """
+        for entry_id, meta in self._store._read_stash_manifest().items():
+            if meta.get("configSlot") == account_num and meta.get("consumedFp"):
+                self._retire_stash_entry(entry_id, account_num)
 
     def _adopt_stashed_successor(
         self, account_num: str, email: str, current: str
@@ -4982,6 +5006,7 @@ class ClaudeAccountSwitcher:
         if displace_slot:
             d_num, d_email, d_org = displace_slot
             self._delete_account_files(d_num, d_email)
+            self._delete_unsaved_logins(d_num)
             data = self._get_sequence_data()
             if int(d_num) in data["sequence"]:
                 data["sequence"].remove(int(d_num))
@@ -5217,6 +5242,7 @@ class ClaudeAccountSwitcher:
         if displace_slot:
             d_num, d_email, d_org = displace_slot
             self._delete_account_files(d_num, d_email)
+            self._delete_unsaved_logins(d_num)
             data = self._get_sequence_data()
             if int(d_num) in data["sequence"]:
                 data["sequence"].remove(int(d_num))
@@ -5696,6 +5722,7 @@ class ClaudeAccountSwitcher:
 
         # Remove backup files
         self._delete_account_files(account_num, email)
+        self._delete_unsaved_logins(account_num)
 
         # Update sequence.json
         del data["accounts"][account_num]

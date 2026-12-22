@@ -1604,7 +1604,7 @@ def fetch_usage(access_token: str) -> dict | None:
 # `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
-    "live-login",
+    "login-unsaved", "live-login",
 )
 
 
@@ -1704,6 +1704,12 @@ def try_fetch_usage_for_account(
                     if dead else None
                 ),
             )
+
+        if refresh.error is not None and not refresh.stashed:
+            # Neither saved nor kept, so the renewed login ends with this
+            # call. Usage read with it would hide that until the next check
+            # finds the stored one spent.
+            return UsageOutcome(None, error="login-unsaved")
 
         working_credentials = refresh.credentials
         if refresh_via is None:
