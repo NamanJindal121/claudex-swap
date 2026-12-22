@@ -870,13 +870,20 @@ def test_daemon_switch_json_requires_explicit_restart(store, pair, monkeypatch, 
 def test_daemon_restart_rechecks_selection(store, pair, monkeypatch):
     from claude_swap.codex import daemon
 
-    run = Mock()
-    monkeypatch.setattr(subprocess, "run", run)
+    start = Mock()
+    command = start.return_value
+    command.wait.return_value = 0
+    monkeypatch.setattr(subprocess, "Popen", start)
     with pytest.raises(CodexError, match="changed"):
         daemon.restart(pair[1].uid)
-    run.assert_not_called()
+    start.assert_not_called()
     daemon.restart(pair[0].uid)
-    assert run.call_args.args[0] == ["codex", "app-server", "daemon", "restart"]
+    assert start.call_args.args[0] == ["codex", "app-server", "daemon", "restart"]
+    assert command.wait.call_args.args[0] > 300  # the longest Codex can wait for a turn
+    command.wait.side_effect = subprocess.TimeoutExpired("codex", 1)
+    with pytest.raises(CodexError, match="may be stopped. Run `codex app-server daemon restart`"):
+        daemon.restart(pair[0].uid)
+    command.kill.assert_not_called()  # it may still finish
 
 
 def test_daemon_warning_preserves_disk_identity(store, pair, monkeypatch):
@@ -914,6 +921,26 @@ def test_interactive_restart_is_opt_in(store, pair, monkeypatch, capsys, answer,
     else:
         restart.assert_not_called()
         assert "--no-daemon" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_switch_to_the_login_in_use(store, pair, monkeypatch, capsys, stale):
+    from claude_swap.codex import daemon
+
+    monkeypatch.setattr(daemon, "running", lambda: True)
+    monkeypatch.setattr(daemon, "may_be_stale", lambda: stale)
+    monkeypatch.setattr(daemon, "restart", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda message: prompts.append(message) or "n")
+    invoke(monkeypatch, "codex", "switch", "personal")
+    out = capsys.readouterr().out
+    assert "Already on" in out and "Switched to" not in out and "Selected" not in out
+    assert bool(prompts) is stale and ("--no-daemon" in out) is stale
+    invoke(monkeypatch, "codex", "switch", "personal", "--json")
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["daemonRestarted"] is False and ("warning" in payload) is stale
 
 
 def test_unrecognized_switch_option_never_rotates_credentials(store, pair, monkeypatch):

@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.printer import accent, bolded, dimmed, muted
+from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted
 
 from . import CodexError, daemon
 from .store import Store
@@ -91,6 +91,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     return parser
 
 
+@codex_accent()
 def main(argv: list[str], prog: str) -> None:
     parser = _parser(prog)
     args = parser.parse_args(argv)
@@ -119,10 +120,14 @@ def main(argv: list[str], prog: str) -> None:
             account = store.login(args.account, args.alias, args.method, key)
         elif verb == "switch":
             account = store.switch(args.account)
+            if not store.switched and not as_json:
+                print(f"{accent('Already on')} Codex Account-{account.number} ({account.label})")
             running = daemon.running()
             restart = running and args.restart_daemon
-            if running and not restart and not as_json and sys.stdin.isatty() and sys.stdout.isatty():
-                print(f"Selected Codex login on disk: {account.label}")
+            stale = running and (store.switched or daemon.may_be_stale())
+            if stale and not restart and not as_json and sys.stdin.isatty() and sys.stdout.isatty():
+                if store.switched:
+                    print(f"Selected Codex login on disk: {account.label}")
                 try:
                     restart = input(f"{daemon.PROMPT} [y/N] ").strip().lower() in ("y", "yes")
                 except EOFError:
@@ -133,20 +138,21 @@ def main(argv: list[str], prog: str) -> None:
                 result = {"schemaVersion": 1, "provider": "codex", "to": account_info(account)}
                 if running:
                     result["daemonRestarted"] = restart
-                    if not restart:
+                    if stale and not restart:
                         result["warning"] = daemon.NOTE
                 print(json.dumps(result, indent=2))
                 return
-            label = "Selected on disk:" if running and not restart else "Switched to"
-            print(f"{accent(label)} Codex Account-{account.number} ({account.label})")
-            try:
-                print(text(snapshot(internal=True)))
-            except Exception:
-                # The switch has committed. Never report a failed repaint as a failed switch.
-                print(dimmed("  (usage display unavailable — run `cswap codex list` to retry)"))
-            if running and not restart:
+            if store.switched:
+                label = "Selected on disk:" if stale and not restart else "Switched to"
+                print(f"{accent(label)} Codex Account-{account.number} ({account.label})")
+                try:
+                    print(text(snapshot(internal=True)))
+                except Exception:
+                    # The switch has committed. Never report a failed repaint as a failed switch.
+                    print(dimmed("  (usage display unavailable — run `cswap codex list` to retry)"))
+            if stale and not restart:
                 print("\nUse `codex --no-daemon` or, after saving work, `codex app-server daemon restart`.")
-            else:
+            elif store.switched or restart:
                 print(dimmed("\nStart a new Codex session and check /status."))
             return
         elif verb in ("alias", "rename"):

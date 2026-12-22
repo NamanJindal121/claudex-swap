@@ -251,6 +251,8 @@ def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False
                     continue
                 row = account_info(account)
                 row["uid"] = account.uid
+                if internal:
+                    row["running"] = store.is_running(account.uid)
                 row["active"] = active
                 result["accounts"].append(row)
                 entry = entries[row["number"]]
@@ -353,12 +355,13 @@ def card(row: dict) -> AccountSnapshot:
     )
 
 
+@printer.codex_accent()
 def text(view: dict, *, status: bool = False) -> str:
     from claude_swap.switcher import (
         _usage_entry_lines, account_heading, fit_usage_layout, status_heading,
     )
 
-    lines = [printer.bolded("Codex")]
+    lines = [printer.bold_accent("Codex")]
     if view.get("error"):
         lines.append(printer.dimmed(view["error"]))
     if view.get("warning"):

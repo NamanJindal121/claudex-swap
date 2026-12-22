@@ -8,7 +8,13 @@ loop never touches file locks, keychain subprocesses, or the network.
 
 from __future__ import annotations
 
+import re
+import shutil
+import signal
+import subprocess
 import time
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 
@@ -20,6 +26,7 @@ from textual.worker import WorkerState
 from claude_swap import codex, printer
 from claude_swap.codex import daemon, views as codex_views
 from claude_swap.codex.store import Store
+from claude_swap.exceptions import SwitchError
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import load_settings, load_ui_settings, set_setting
@@ -28,7 +35,17 @@ from claude_swap.tui.autoview import AutoScreen
 from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
 from claude_swap.tui.data import ActionResult, SnapshotSource, format_duration, run_action
 from claude_swap.tui.modals import AddTokenModal, ConfirmModal, OutputModal, TokenForm
-from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT
+from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT, INFO
+
+
+@contextmanager
+def _ctrl_c_interrupts():
+    """Raise KeyboardInterrupt on Ctrl-C. asyncio's own handler ends the app instead."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 class CswapApp(App):
@@ -50,6 +67,9 @@ class CswapApp(App):
 
     codex_view: reactive[dict | None] = reactive(None)
     snapshot: reactive[AccountsSnapshot | None] = reactive(None)
+    # The accounts a switch could move to: slot numbers for Claude,
+    # "codex:<uid>" for Codex. None while still loading with none found yet.
+    switch_targets: reactive[frozenset[str] | None] = reactive(None, bindings=True)
     refresh_status: reactive[str] = reactive("")
     busy: reactive[bool] = reactive(False)
 
@@ -75,6 +95,7 @@ class CswapApp(App):
         self._normal_started_at: float | None = None
         self._refresh_generation = 0
         self._applied_generation = 0
+        self._codex_known = not include_codex
         self._last_refresh_error = ""
         # The auto-switch lines, drawn as ticks on the status strip's bars
         # everywhere: the threshold on the 5h row, the weekly line (when
@@ -92,6 +113,10 @@ class CswapApp(App):
             self._theme_name, self.org_tag = ui.theme, ui.org_tag
         except Exception:
             self._theme_name, self.org_tag = "auto", "auto"
+
+    def get_theme_variable_defaults(self) -> dict[str, str]:
+        # cswap.tcss is parsed before on_mount registers the themes defining this.
+        return {"info": INFO}
 
     def on_mount(self) -> None:
         self.register_theme(CSWAP_DARK)
@@ -141,6 +166,33 @@ class CswapApp(App):
     def _apply_codex(self, view: dict | None) -> None:
         self._codex_refreshing = False
         self.codex_view = view
+        self._codex_known = True
+        self._update_switch_targets()
+
+    @property
+    def codex_listed(self) -> bool:
+        return bool((self.codex_view or {}).get("accounts"))
+
+    @property
+    def codex_offered(self) -> bool:
+        """Whether Codex accounts can be added: some are listed, or Codex is installed."""
+        return self.codex_listed or (self._include_codex and shutil.which("codex") is not None)
+
+    def codex_row(self, uid: str) -> dict | None:
+        return next((r for r in (self.codex_view or {}).get("accounts", []) if r["uid"] == uid), None)
+
+    def name_claude(self, text: str) -> str:
+        """Say "Claude account" in ``text`` while Codex accounts are listed too."""
+        if not self.codex_listed:
+            return text
+        return re.sub(r"(?<!Codex )\b(?=[Aa]ccount([- ?]|$))", "Claude ", text, count=1)
+
+    def _update_switch_targets(self) -> None:
+        snap, view = self.snapshot, self.codex_view or {}
+        targets = {a.number for a in (snap.accounts if snap else ()) if a.switchable and not a.is_active}
+        targets |= {"codex:" + r["uid"] for r in view.get("accounts", []) if not r["active"]}
+        known = snap is not None and self._codex_known
+        self.switch_targets = frozenset(targets) if targets or known else None
 
     def _start_normal_refresh(self, *, full: bool) -> None:
         if self._normal_refreshing:
@@ -216,6 +268,7 @@ class CswapApp(App):
                 accounts=accounts,
                 taken_at=max(current.taken_at, snap.taken_at),
             )
+        self._update_switch_targets()
         self._update_refresh_status()
 
     def _update_refresh_status(self) -> None:
@@ -297,27 +350,35 @@ class CswapApp(App):
             self.push_screen(OutputModal(f"{label} — failed", result.output))
             return
         payload = result.payload or {}
+        to = payload.get("to") or {}
+        target = to.get("email") or f"account {to.get('number')}"
+        service = payload.get("service") or ("Claude" if self.codex_listed else "")
+        if service:
+            target = f"{service} · {target}"
+        already = None
+        if payload.get("reason") == "already-active":
+            already = f"Already using {target}"
         if "codexRestart" in payload:
             uid = payload["codexRestart"]
             self.push_screen(
                 ConfirmModal(daemon.PROMPT + "\n\nIf you cancel, use `codex --no-daemon`.",
-                             title="Codex login selected on disk", yes_label="Restart"),
+                             title=already or "Codex login selected on disk", yes_label="Restart"),
                 partial(self._restart_codex, uid),
             )
             return
         if "switched" in payload:
             if payload.get("switched"):
-                to = payload.get("to") or {}
-                target = to.get("email") or f"account {to.get('number')}"
                 self.notify(f"Switched to {target}", title="Switch")
+            elif already:
+                self.notify(already, title="No switch", severity="warning")
             else:
                 reason = str(payload.get("reason") or "no switch performed")
                 self.notify(reason, title="No switch", severity="warning")
             return
         if show_output and result.output.strip():
-            self.push_screen(OutputModal(label, result.output))
+            self.push_screen(OutputModal(label, self.name_claude(result.output)))
         elif result.first_line:
-            self.notify(result.first_line)
+            self.notify(self.name_claude(result.first_line))
 
     # -- account operations ----------------------------------------------------
 
@@ -331,17 +392,34 @@ class CswapApp(App):
 
     def do_switch_codex(self, number: str, uid: str) -> None:
         def activate():
-            account = Store().switch(number, expected=uid)
-            if daemon.running():
-                return {"codexRestart": uid}
-            return {"switched": True, "to": {"email": f"Codex · {account.label}"}}
+            store = Store()
+            account = store.switch(number, expected=uid)
+            result = {"service": "Codex", "switched": store.switched, "to": {"email": account.label}}
+            if not store.switched:
+                result["reason"] = "already-active"
+            if (store.switched or daemon.may_be_stale()) and daemon.running():
+                result["codexRestart"] = uid
+            return result
 
         self._start_action(f"Switch to Codex account {number}", activate)
 
-    def do_switch(self, number: str) -> None:
-        self._start_action(
-            f"Switch to account {number}",
-            partial(self.switcher.switch_to, number, json_output=True),
+    def _start_on_account(self, label: str, acc: AccountSnapshot, action: Callable) -> None:
+        """Run ``action`` on the account the user chose, not on whichever one has
+        its slot by now: a swap or move elsewhere can put another account there."""
+        def run():
+            _, email, org_uuid = self.switcher.resolve_account(acc.number)
+            if (email, org_uuid) != (acc.email, acc.org_uuid):
+                raise SwitchError(
+                    f"Account {acc.number} is now {email}, not {acc.email}. Nothing was changed."
+                )
+            return action()
+
+        self._start_action(label, run)
+
+    def do_switch(self, acc: AccountSnapshot) -> None:
+        self._start_on_account(
+            f"Switch to account {acc.number}", acc,
+            partial(self.switcher.switch_to, acc.number, json_output=True),
         )
 
     def action_switch_best(self) -> None:
@@ -350,40 +428,67 @@ class CswapApp(App):
             partial(self.switcher.switch, strategy="best", json_output=True),
         )
 
-    def do_toggle_disabled(self, number: str) -> None:
-        """Hold the account out of auto-rotation, or return it — reads its
-        current state from the live snapshot to pick the direction."""
-        snap = self.snapshot
-        acc = next(
-            (a for a in (snap.accounts if snap else ()) if a.number == number), None
-        )
-        if acc is None:
-            return
+    def do_toggle_disabled(self, acc: AccountSnapshot) -> None:
+        """Hold the account out of auto-rotation, or return it."""
         target = not acc.disabled
         verb = "Disable" if target else "Enable"
-        self._start_action(
-            f"{verb} account {number}",
-            partial(self.switcher.set_account_disabled, number, target),
+        self._start_on_account(
+            self.name_claude(f"{verb} account {acc.number}"), acc,
+            partial(self.switcher.set_account_disabled, acc.number, target),
         )
 
-    def confirm_remove(self, number: str, email: str) -> None:
-        desktop_note = self.switcher.desktop_removal_note(number)
+    def do_toggle_disabled_codex(self, uid: str) -> None:
+        row = self.codex_row(uid)
+        if row is None:
+            return
+        verb = "enable" if row["disabled"] else "disable"
+
+        def toggle():
+            account = Store().edit(row["number"], verb, expected=uid)
+            print(f"{verb.capitalize()}d Codex Account-{account.number} ({account.label}).")
+
+        self._start_action(f"{verb.capitalize()} Codex account {row['number']}", toggle)
+
+    def confirm_remove_codex(self, uid: str) -> None:
+        row = self.codex_row(uid)
+        if row is None:
+            return
+
+        def remove():
+            account = Store().edit(row["number"], "remove", expected=uid)
+            print(f"Removed Codex Account-{account.number} ({account.label}).")
+
+        label = f"Remove Codex account {row['number']}"
         self.push_screen(
             ConfirmModal(
-                f"Remove account {number} ({email})?\n\n"
-                "Its stored credentials and config backup are deleted."
-                + (f"\n\n{desktop_note}" if desktop_note else ""),
-                title="Remove account",
+                f"{label} ({row['label']})?\n\n"
+                "Its saved login is deleted, but access is not revoked. Its "
+                "conversations are kept.",
+                title="Remove Codex account",
                 yes_label="Remove",
             ),
-            partial(self._on_remove_confirm, number),
+            lambda confirmed: self._start_action(label, remove) if confirmed else None,
         )
 
-    def _on_remove_confirm(self, number: str, confirmed: bool | None) -> None:
+    def confirm_remove(self, acc: AccountSnapshot) -> None:
+        note = self.switcher.removal_note(acc.number)
+        self.push_screen(
+            ConfirmModal(
+                self.name_claude(f"Remove account {acc.number} ({acc.email})?\n\n")
+                + "Its stored credentials and config backup are deleted, but access "
+                "is not revoked."
+                + (f"\n\n{note}" if note else ""),
+                title=self.name_claude("Remove account"),
+                yes_label="Remove",
+            ),
+            partial(self._on_remove_confirm, acc),
+        )
+
+    def _on_remove_confirm(self, acc: AccountSnapshot, confirmed: bool | None) -> None:
         if confirmed:
-            self._start_action(
-                f"Remove account {number}",
-                partial(self.switcher.remove_account, number, assume_yes=True),
+            self._start_on_account(
+                self.name_claude(f"Remove account {acc.number}"), acc,
+                partial(self.switcher.remove_account, acc.number, assume_yes=True),
             )
 
     def action_add_current(self) -> None:
@@ -392,7 +497,7 @@ class CswapApp(App):
                 "Back up the current Claude Code login as a managed account?\n\n"
                 "If this account is already managed, its stored credentials "
                 "are refreshed in place.",
-                title="Add account",
+                title=self.name_claude("Add account"),
                 yes_label="Add",
             ),
             self._on_add_confirm,
@@ -413,36 +518,81 @@ class CswapApp(App):
                 "The dashboard steps aside and this terminal shows a sign-in "
                 "link: open it in a private window, sign in, and paste the "
                 "code back. The account you are using stays active.",
-                title="Add account",
+                title=self.name_claude("Add account"),
                 yes_label="Sign in",
             ),
             self._on_signin_confirm,
         )
 
     def _on_signin_confirm(self, confirmed: bool | None) -> None:
-        """Hand the terminal to ``cswap login`` and show what it reported.
+        if confirmed:
+            self._sign_in(
+                self.name_claude("Sign in to another account"),
+                self.switcher.login_account, "cswap login",
+            )
 
-        The one action that blocks the UI loop, on purpose: Claude Code's
+    def _sign_in(self, label: str, sign_in, command: str) -> None:
+        """Hand the terminal to ``sign_in`` and show what it reported.
+
+        The one action that blocks the UI loop, on purpose: the service's
         sign-in is a terminal prompt, so the app is suspended until it
         returns. ``run_action`` captures what cswap prints for the result
         modal; the sign-in itself is a child process and writes to the
         terminal directly.
         """
-        if not confirmed:
-            return
         if self.busy:
             self.notify("Another action is still running", severity="warning")
             return
         try:
-            with self.suspend():
-                result = run_action(self.switcher.login_account)
+            with self.suspend(), _ctrl_c_interrupts():
+                result = run_action(sign_in)
         except SuspendNotSupported:
             self.notify(
-                "This terminal cannot be handed over. Run: cswap login",
+                f"This terminal cannot be handed over. Run: {command}",
                 severity="warning",
             )
             return
-        self._action_done("Sign in to another account", result, True)
+        self._action_done(label, result, True)
+
+    def action_add_codex_current(self) -> None:
+        def add():
+            account = Store().add()
+            print(f"Saved Codex Account-{account.number} ({account.label}).")
+
+        self.push_screen(
+            ConfirmModal(
+                "Save the login Codex is using now as a managed account?",
+                title="Add Codex account",
+                yes_label="Add",
+            ),
+            lambda confirmed: self._start_action("Add current Codex login", add) if confirmed else None,
+        )
+
+    def action_add_codex_signin(self) -> None:
+        def sign_in():
+            try:
+                account = Store().login(None, "", None, None)
+            except KeyboardInterrupt:
+                print("Sign-in cancelled. Nothing was changed.")
+                return
+            except (OSError, subprocess.SubprocessError):
+                raise codex.CodexError("Cannot run Codex. Check that it is installed.") from None
+            print(f"Saved Codex Account-{account.number} ({account.label}). Switch to it to use it.")
+
+        self.push_screen(
+            ConfirmModal(
+                "Sign in to another account through Codex?\n\n"
+                "The dashboard steps aside while Codex signs in through your "
+                "browser. The account you are using stays active.\n\n"
+                "Without a browser on this machine, run "
+                "`cswap codex login --device-auth` instead.",
+                title="Add Codex account",
+                yes_label="Sign in",
+            ),
+            lambda confirmed: self._sign_in(
+                "Sign in to another Codex account", sign_in, "cswap codex login",
+            ) if confirmed else None,
+        )
 
     def action_add_token(self) -> None:
         self.push_screen(AddTokenModal(), self._on_token_form)
@@ -452,7 +602,7 @@ class CswapApp(App):
             return
         run = partial(
             self._start_action,
-            "Add account from token",
+            self.name_claude("Add account from token"),
             partial(
                 self.switcher.add_account_from_token,
                 token=form.token,
@@ -466,7 +616,8 @@ class CswapApp(App):
         if occupant is not None:
             self.push_screen(
                 ConfirmModal(
-                    f"Slot {form.slot} is occupied by {occupant}. Overwrite?",
+                    f"{'Claude slot' if self.codex_listed else 'Slot'} {form.slot} "
+                    f"is occupied by {occupant}. Overwrite?",
                     title="Overwrite slot",
                     yes_label="Overwrite",
                 ),
@@ -503,6 +654,11 @@ class CswapApp(App):
         """Whether ``ui.orgTag`` draws ``acc``'s org tag in any TUI account view."""
         accounts = self.snapshot.accounts if self.snapshot else ()
         return org_tag_shown(self.org_tag, acc.email, [a.email for a in accounts])
+
+    def codex_tag_shown(self, acc: AccountSnapshot) -> bool:
+        """``tag_shown`` for a Codex card."""
+        emails = [codex_views.card(row).email for row in (self.codex_view or {}).get("accounts", [])]
+        return bool(acc.org_name) and org_tag_shown(self.org_tag, acc.email, emails)
 
     # -- theme --------------------------------------------------------------
 

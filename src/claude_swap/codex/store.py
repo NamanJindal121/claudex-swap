@@ -101,6 +101,7 @@ class Store:
         self.journal = self.root / "switch.json"
         self._reservation = self.root / "hot-reload.json"
         self.accounts: list[Account] = []
+        self.switched = False  # whether the last switch() changed the live login
 
     def profile(self, uid: str) -> Path:
         if not isinstance(uid, str) or not re.fullmatch("[0-9a-f]{64}", uid):
@@ -258,6 +259,14 @@ class Store:
                 raise CodexError("This Codex account is running. Close that session first.")
             pid_file.unlink()
 
+    def is_running(self, uid: str) -> bool:
+        """Whether a ``run`` session is using this account."""
+        try:
+            self._idle(self.profile(uid))
+        except CodexError:
+            return True
+        return False
+
     def _record_edit(self, account: Account, action: str) -> None:
         # Recovery needs only the ID: restore an interrupted registration
         # without an alias, or finish removal if the credential is gone.
@@ -322,6 +331,7 @@ class Store:
         return account
 
     def switch(self, target: str | None = None, *, expected: str | None = None) -> Account:
+        self.switched = False
         check_storage(self.home)
         with self.locked(), _auth_locks(self.home):
             live = Login.read(self.home)
@@ -356,6 +366,7 @@ class Store:
                 except BaseException:
                     self._recover_switch(old, account.uid)
                     raise
+                self.switched = True
                 self.journal.unlink()
                 return account
 
