@@ -17,7 +17,13 @@ NOTE = (
     "Active marks the login on disk. The Codex server may still use the previous "
     "account. Start with `codex --no-daemon` or restart the server after saving work."
 )
-PROMPT = "Restart the shared Codex server to pick up this login? This may interrupt active sessions."
+PROMPT = (
+    "Restart the shared Codex server to pick up this login? Running turns get up to a "
+    "minute to finish, then are interrupted. Background commands stop."
+)
+# Codex 0.179.0 waits shutdownGraceSeconds for running turns (60 by default, 300 at
+# most), then stops and starts the server. Giving up before it does leaves none running.
+_RESTART_TIMEOUT_S = 400
 
 
 def may_be_stale() -> bool:
@@ -49,10 +55,10 @@ def restart(expected_uid: str) -> None:
             raise CodexError("The live login changed. Codex server not restarted.")
         subprocess.run(
             ["codex", "app-server", "daemon", "restart"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_RESTART_TIMEOUT_S, check=True,
         )
     except (OSError, subprocess.SubprocessError):
         raise CodexError(
-            "Login selected on disk, but server restart was not confirmed. "
-            "Use `codex --no-daemon` and verify /status."
+            "Login selected on disk, but the Codex server restart was not confirmed. "
+            "The server may be stopped. Run `codex app-server daemon restart`, then check /status."
         ) from None

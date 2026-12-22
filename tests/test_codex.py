@@ -490,6 +490,10 @@ def test_daemon_restart_rechecks_selection(store, pair, monkeypatch):
     run.assert_not_called()
     daemon.restart(pair[0].uid)
     assert run.call_args.args[0] == ["codex", "app-server", "daemon", "restart"]
+    assert run.call_args.kwargs["timeout"] > 300  # the longest Codex can wait for a turn
+    run.side_effect = subprocess.TimeoutExpired("codex", 1)
+    with pytest.raises(CodexError, match="may be stopped. Run `codex app-server daemon restart`"):
+        daemon.restart(pair[0].uid)
 
 
 def test_daemon_warning_preserves_disk_identity(store, pair, monkeypatch):
