@@ -237,6 +237,64 @@ def test_switch_during_a_renewal_keeps_the_new_login(store, due, monkeypatch):
     assert b"renewed" in Login.read(store.home).raw
 
 
+def test_a_refused_read_right_after_the_switch_loses_nothing(store, due, monkeypatch):
+    """Windows can refuse it for a moment, for example while a virus scanner has the file."""
+    first, second = due
+    live, read, refused = store.home / "auth.json", Path.read_bytes, []
+    incoming = read(store.profile(second.uid) / "auth.json")
+    catch = store._catch_renewal
+
+    def switched(outgoing, *more):
+        # It builds on the login it is given, so that must be what the live file holds.
+        assert read(live) == incoming
+        assert all(login.raw == incoming for login in more if isinstance(login, Login))
+        catch(outgoing, *more)
+
+    def refuse_once(path):
+        if path == live and store.switched and not refused and threading.current_thread() is threading.main_thread():
+            refused.append(path)
+            raise PermissionError
+        return read(path)
+
+    monkeypatch.setattr(store, "_catch_renewal", switched)
+    monkeypatch.setattr(Path, "read_bytes", refuse_once)
+    new = json.loads(chat("one", refresh="renewed"))["tokens"]
+    codex = codex_renewal(store, new)
+    store.switch("2")
+    codex.join()
+    assert refused and json.loads(Login.read(store.profile(first.uid)).raw)["tokens"] == new
+    assert json.loads(read(live)) == json.loads(incoming)
+
+
+@pytest.mark.parametrize("times, works", [(1, True), (99, False)])
+def test_a_busy_live_login_is_replaced_on_a_retry_or_kept(store, pair, monkeypatch, times, works):
+    live, replace, refused = store.home / "auth.json", os.replace, []
+    before = live.read_bytes()
+
+    def busy(source, dest):
+        if dest == live and len(refused) < times:
+            refused.append(dest)
+            error = PermissionError(13, "Access is denied")
+            error.winerror = 5
+            raise error
+        replace(source, dest)
+
+    monkeypatch.setattr("claude_swap.fsutil.sys", types.SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(os, "replace", busy)
+    began = time.monotonic()
+    if works:
+        store.switch("2")
+        assert Login.read(store.home).uid == pair[1].uid
+    else:
+        with pytest.raises(PermissionError):
+            store.switch("2")
+        assert live.read_bytes() == before and not store.switched
+        assert not (store.profile(pair[0].uid) / "auth.json").exists()
+        assert Login.read(store.profile(pair[1].uid)).uid == pair[1].uid
+    assert not store.journal.exists()
+    assert time.monotonic() - began < 4  # Codex 0.179.0 waits 5 seconds for the locks
+
+
 def test_switch_waits_only_if_codex_may_be_renewing(store, pair, monkeypatch):
     waits = Mock(side_effect=store._catch_renewal)
     monkeypatch.setattr(store, "_catch_renewal", waits)
