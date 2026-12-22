@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, is_link
+from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, is_link, replace_with_retry
 from claude_swap.locking import FileLock
 from claude_swap.models import normalize_account_priority, normalize_account_threshold
 from claude_swap.process_detection import is_pid_alive
@@ -424,19 +424,20 @@ class Store:
                         atomic_write_bytes(outgoing / "auth.json", live.raw, follow_symlinks=False)
                     source = profile / "auth.json"
                     source.chmod(0o600)
-                    os.replace(source, self.home / "auth.json")
+                    replace_with_retry(source, self.home / "auth.json")
                 except BaseException:
                     self._recover_switch(old, account.uid)
                     raise
                 self.switched = True
                 if live and live.renewal_due and incoming.access:  # not for an API key
-                    self._catch_renewal(live, native)
+                    self._catch_renewal(live, incoming, native)
                 else:
                     self.journal.unlink()
                 return account
 
-    def _catch_renewal(self, login: Login, native: ExitStack) -> None:
-        """Keep the new tokens if Codex is renewing the outgoing login right now.
+    def _catch_renewal(self, login: Login, incoming: Login, native: ExitStack) -> None:
+        """Keep the new tokens if Codex is renewing the outgoing ``login`` right now.
+        ``incoming`` is what the live file holds, as no one else can write it yet.
 
         Nothing here can fail the switch, which is done. What stays unfinished
         is in the journal, and the next command finishes it.
@@ -445,7 +446,9 @@ class Store:
         with suppress(ClaudeSwitchError, OSError):
             atomic_write_text(self.journal, json.dumps({"action": "collect", "uid": login.uid}),
                               follow_symlinks=False)
-            doc = _read_json(path)
+            # Not read back: on Windows that can fail right after the switch, and Codex
+            # would find no place for the new tokens.
+            doc = json.loads(incoming.raw)
             doc["other_sessions"] = [json.loads(login.raw) | {"cswap": True}]
             atomic_write_text(path, json.dumps(doc, indent=2), follow_symlinks=False)
             native.close()  # Codex needs these locks to save
