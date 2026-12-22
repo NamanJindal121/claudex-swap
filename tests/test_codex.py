@@ -239,6 +239,8 @@ def test_switch_during_a_renewal_keeps_the_new_login(store, due, monkeypatch):
 
 def test_a_refused_read_right_after_the_switch_loses_nothing(store, due, monkeypatch):
     """Windows can refuse it for a moment, for example while a virus scanner has the file."""
+    # The fixture's 0.1 s can expire in a single lock retry by the renewal thread.
+    monkeypatch.setattr("claude_swap.codex.store._RENEWAL_WAIT_S", 10)
     first, second = due
     live, read, refused = store.home / "auth.json", Path.read_bytes, []
     incoming = read(store.profile(second.uid) / "auth.json")
