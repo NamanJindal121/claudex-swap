@@ -146,6 +146,6 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 
 ## Tests
 
-`uv sync`, then `uv run pytest`. CI runs the same on Linux, macOS and Windows. Tests are mostly one file per module, `tests/test_<module>.py`.
+`uv sync`, then `uv run pytest`. CI runs the same on Linux and Windows, and on macOS for releases and changes to macOS code (`.github/workflows/macos.yml`). Tests are mostly one file per module, `tests/test_<module>.py`.
 
 Tests cannot write the real account store: `tests/conftest.py` installs a process-wide guard that refuses any write under the real data paths, on top of the per-test temporary home.

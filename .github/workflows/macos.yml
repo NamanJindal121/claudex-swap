@@ -1,0 +1,80 @@
+name: macOS
+
+# Not on every pull request: GitHub has few Macs to give out, and a job can wait
+# longer for one than all the tests take. So it runs for
+# - releases, which change the version in pyproject.toml and uv.lock,
+# - changes to the code that only a Mac can test, and to its tests,
+# - merges from upstream, which nearly always touch one of these files.
+# For anything else, start it by hand: Actions, macOS, Run workflow. That's worth
+# it for Keychain changes in switcher.py or session.py, which are not listed
+# because most pull requests touch them.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/macos.yml
+      - src/claude_swap/app_bundle.py
+      - src/claude_swap/credentials.py
+      - src/claude_swap/desktop.py
+      - src/claude_swap/launch_agent.py
+      - src/claude_swap/macos_keychain.py
+      - src/claude_swap/menubar.py
+      - src/claude_swap/migrations.py
+      - src/claude_swap/signin.py
+      - src/claude_swap/spawn.py
+      - tests/conftest.py
+      - tests/test_app_bundle.py
+      - tests/test_credentials.py
+      - tests/test_desktop.py
+      - tests/test_launch_agent.py
+      - tests/test_macos_keychain*.py
+      - tests/test_menubar.py
+      - tests/test_migrations.py
+      - tests/test_real_keychain_grouping.py
+      - tests/test_signin.py
+      - tests/test_spawn.py
+
+permissions:
+  contents: read
+
+# A new commit on a pull request cancels the run of the one before it. A run
+# started by hand has a group of its own, so nothing cancels it.
+concurrency:
+  group: macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Both Pythons in one job, because every job waits for a Mac of its own, and
+    # GitHub cancels it when none is free for long.
+    name: macOS, Python 3.12 and 3.15
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      # faulthandler dumps every thread's stack past the budget, the only clue
+      # when a `security` call blocks on an invisible SecurityAgent dialog.
+      # `timeout-minutes` then ends the step.
+      - name: Python 3.12
+        env: { UV_PYTHON: '3.12' }
+        timeout-minutes: 15
+        run: &checks |
+          uv sync --locked
+          uv run --locked cswap --version
+          uv run --locked cross-swap --version
+          uv run --locked cswap codex switch --help
+          uv run pytest -o faulthandler_timeout=600
+
+      - name: Python 3.15
+        # Also after a failure on 3.12, so that one doesn't hide the other.
+        if: ${{ !cancelled() }}
+        env: { UV_PYTHON: '3.15' }
+        timeout-minutes: 15
+        run: *checks
