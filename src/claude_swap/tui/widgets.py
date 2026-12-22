@@ -549,8 +549,8 @@ class AccountsPanel(Static):
             if acc.is_active:
                 blocks.append(
                     fitted_card_text(
-                        acc, width, panel_width, threshold=None if codex else app.threshold_pct,
-                        weekly_threshold=None if codex else app.weekly_threshold_pct, now=now,
+                        acc, width, panel_width, threshold=app.threshold_pct,
+                        weekly_threshold=app.weekly_threshold_pct, now=now,
                         palette=palette, show_tag=show_tag(acc),
                         label_width=self._label_width,
                     )

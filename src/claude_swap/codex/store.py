@@ -27,6 +27,7 @@ from pathlib import Path
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, is_link
 from claude_swap.locking import FileLock
+from claude_swap.models import normalize_account_priority, normalize_account_threshold
 from claude_swap.process_detection import is_pid_alive
 
 from . import CodexError, codex_home, refresh
@@ -45,6 +46,8 @@ class Account:
     workspace: str
     alias: str = ""
     disabled: bool = False
+    threshold: float | None = None  # its own switch line, instead of autoswitch.threshold
+    priority: int = 0
 
     @property
     def label(self) -> str:
@@ -160,6 +163,9 @@ class Store:
                             or not all(isinstance(s, str) and s.isprintable()
                                        for s in (a.email, a.alias, a.workspace))):
                         raise ValueError
+                    if a.threshold is not None:
+                        a.threshold = normalize_account_threshold(a.threshold)
+                    a.priority = normalize_account_priority(a.priority)
                 if (len({a.uid for a in self.accounts}) != len(self.accounts)
                         or len({a.number for a in self.accounts}) != len(self.accounts)):
                     raise ValueError
@@ -182,8 +188,10 @@ class Store:
             yield
 
     def _save(self) -> None:
-        atomic_write_text(self.index, json.dumps([asdict(a) for a in self.accounts], indent=2),
-                          follow_symlinks=False)
+        # cswap 0.3.0 and older refuse a row with a field they don't know.
+        rows = [{name: value for name, value in asdict(a).items()
+                 if value or name not in ("threshold", "priority")} for a in self.accounts]
+        atomic_write_text(self.index, json.dumps(rows, indent=2), follow_symlinks=False)
 
     def resolve(self, name: str) -> Account:
         matches = [a for a in self.accounts if name and name.casefold() in
@@ -481,7 +489,8 @@ class Store:
                     self._save_renewed(saved, renewed)
         self.journal.unlink()
 
-    def edit(self, target: str, action: str, alias: str = "", *, expected: str | None = None) -> Account:
+    def edit(self, target: str, action: str, value: str | None = "", *, expected: str | None = None) -> Account:
+        """``value`` is the new alias, threshold or priority. An empty one clears it."""
         with self.locked():
             account = self.resolve(target)
             if expected and account.uid != expected:
@@ -504,7 +513,13 @@ class Store:
                     self.journal.unlink()
                     return account
             elif action == "alias":
-                self._set_alias(account, alias)
+                self._set_alias(account, value)
+            elif action in ("threshold", "priority"):
+                normalize = {"threshold": normalize_account_threshold, "priority": normalize_account_priority}
+                try:
+                    setattr(account, action, normalize[action](value) if value else getattr(Account, action))
+                except ValueError as exc:
+                    raise CodexError(str(exc)) from None
             elif action in ("disable", "enable"):
                 account.disabled = action == "disable"
             else:

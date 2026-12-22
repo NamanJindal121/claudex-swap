@@ -831,6 +831,53 @@ def used(*percents, reset=None, seconds=(18000, 604800), **extra):
         for percent, length in zip(percents, seconds)], **extra}
 
 
+def test_threshold_and_priority(store, pair, monkeypatch, capsys):
+    def index():
+        return {row["number"]: row for row in json.loads(store.index.read_text())}
+
+    old = store.index.read_text()
+    invoke(monkeypatch, "codex", "threshold", "office", "85")
+    invoke(monkeypatch, "codex", "priority", "2", "3")
+    assert (index()[2]["threshold"], index()[2]["priority"]) == (85.0, 3)
+    # Older versions refuse an index with fields they don't know.
+    assert not {"threshold", "priority"} & index()[1].keys()
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "threshold")
+    out = capsys.readouterr().out
+    assert "global default  90%" in out and "Codex Account-2  office  85%" in out and "Account-1" not in out
+    invoke(monkeypatch, "codex", "priority")
+    out = capsys.readouterr().out
+    assert "Codex Account-1  personal  0" in out and "Codex Account-2  office  3" in out
+    rows = views.snapshot(reuse_s=60)["accounts"]
+    assert "threshold" not in rows[0] and rows[1]["threshold"] == 85.0 and "priority" not in rows[1]
+
+    # They belong to the account: a new sign-in keeps them, removing it doesn't.
+    signin(monkeypatch, store, chat("two", refresh="new"), target="office")
+    assert (index()[2]["threshold"], index()[2]["priority"]) == (85.0, 3)
+    store.edit("2", "remove")
+    assert signin(monkeypatch, store, chat("two"), "office").threshold is None
+    assert store.index.read_text() == old
+    invoke(monkeypatch, "codex", "threshold", "2", "85")
+    invoke(monkeypatch, "codex", "priority", "2", "3")
+    invoke(monkeypatch, "codex", "threshold", "2", "--unset")
+    invoke(monkeypatch, "codex", "priority", "2", "--unset")
+    assert store.index.read_text() == old
+
+
+@pytest.mark.parametrize("args, message", [
+    (("threshold", "2", "30"), "between 40 and 99.9"), (("threshold", "2", "high"), "between 40 and 99.9"),
+    (("priority", "2", "1001"), "between 0 and 1000"), (("priority", "2", "1.5"), "between 0 and 1000"),
+    (("threshold", "2"), "specify a value or --unset"),
+    (("priority", "2", "1", "--unset"), "specify a value or --unset"),
+])
+def test_rejected_threshold_or_priority_changes_nothing(store, pair, monkeypatch, capsys, args, message):
+    before = store.index.read_bytes()
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, "codex", *args)
+    assert message in capsys.readouterr().err
+    assert store.index.read_bytes() == before
+
+
 @pytest.fixture
 def usage(store, monkeypatch):
     """Saves one login per name, the first one live, each with the given usage."""

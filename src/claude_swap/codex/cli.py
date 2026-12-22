@@ -94,6 +94,14 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     alias.add_argument("account", nargs="?")
     alias.add_argument("name", nargs="?")
     alias.add_argument("--unset", action="store_true")
+    for name, value, help_text in (
+        ("threshold", "PCT", "set the usage at which auto-switch leaves one account; omit to list"),
+        ("priority", "TIER", "rank an account for the priority-consume-first strategy; omit to list"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("account", nargs="?")
+        command.add_argument("value", nargs="?", metavar=value)
+        command.add_argument("--unset", action="store_true", help="go back to the default")
     remove = commands.add_parser("remove", aliases=["rm"], help="forget an inactive login")
     remove.add_argument("account")
     remove.add_argument("-y", "--yes", action="store_true")
@@ -114,6 +122,25 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     run.add_argument("account")
     run.add_argument("args", nargs=argparse.REMAINDER)
     return parser
+
+
+def _list_policies(store: Store, name: str) -> None:
+    """The thresholds that are set, or every account's priority, as Claude's commands list them."""
+    with store.locked():
+        accounts = sorted(store.accounts, key=lambda a: a.number)
+    if name == "priority":
+        print(bolded("Account priorities (higher first; default 0):"))
+        for a in accounts:
+            print(f"  Codex Account-{a.number}  {a.label}  {a.priority}")
+        print(dimmed("Used only by the strategy priority-consume-first"))
+        return
+    print(bolded("Switch-away thresholds:"))
+    print(f"  {dimmed('global default')}  {load_settings(paths.get_backup_root()).threshold:g}%")
+    rows = [a for a in accounts if a.threshold is not None]
+    for a in rows:
+        print(f"  Codex Account-{a.number}  {a.label}  {a.threshold:g}%")
+    if not rows:
+        print(dimmed("  No per-account overrides set"))
 
 
 def show_event(event, as_json: bool) -> None:
@@ -304,6 +331,13 @@ def main(argv: list[str], prog: str) -> None:
             if not args.account or bool(args.name) == args.unset:
                 parser.error("specify a name or --unset")
             account = store.edit(args.account, "alias", args.name or "")
+        elif verb in ("threshold", "priority"):
+            if not args.account and not args.unset:
+                _list_policies(store, verb)
+                return
+            if not args.account or bool(args.value) == args.unset:
+                parser.error("specify a value or --unset")
+            account = store.edit(args.account, verb, args.value)
         elif verb in ("remove", "rm"):
             with store.locked():
                 selected = store.resolve(args.account)

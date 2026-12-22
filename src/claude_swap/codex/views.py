@@ -27,8 +27,8 @@ from http.client import HTTPException
 from claude_swap import oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import USAGE_API_KEY, usage_failure_fields, usage_freshness_fields
-from claude_swap.models import AccountSnapshot, org_tag_shown
-from claude_swap.settings import load_ui_settings
+from claude_swap.models import AccountPolicy, AccountSnapshot, org_tag_shown
+from claude_swap.settings import load_settings, load_ui_settings
 from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 
 from . import daemon, proxy
@@ -267,9 +267,12 @@ ACCOUNT_KEYS = ("number", "email", "alias", "workspace", "disabled", "label")
 
 
 def account_info(account: Account) -> dict:
-    return {"number": str(account.number), "email": account.email or None,
+    info = {"number": str(account.number), "email": account.email or None,
             "alias": account.alias or None, "workspace": account.workspace or None,
             "disabled": account.disabled, "label": account.label}
+    if account.threshold is not None:
+        info["threshold"] = account.threshold
+    return info
 
 
 def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False,
@@ -341,7 +344,7 @@ def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) 
                 if status and not active:
                     continue
                 row = account_info(account)
-                row["uid"] = account.uid
+                row["uid"], row["priority"] = account.uid, account.priority
                 row["running"] = store.is_running(account.uid)
                 row["active"] = active
                 result["accounts"].append(row)
@@ -379,7 +382,7 @@ def _finish(result: dict, internal: bool, status: bool) -> dict:
         for row in result["accounts"]:
             if not status and (usable_at := availability(row).resets_at):
                 row["usableAt"] = usable_at
-            del row["uid"], row["running"]
+            del row["uid"], row["priority"], row["running"]
             row |= _json_fields(row["usage"]["state"], row.pop("entry"))
     return result
 
@@ -513,6 +516,7 @@ def card(row: dict) -> AccountSnapshot:
         disabled=row["disabled"], kind="oauth" if workspace else "api_key",
         switchable=True, usage=_drawn(row),
         subscription_plan=plan or None, proxy_active=bool(row.get("proxyActive")),
+        policy=AccountPolicy(row.get("threshold"), row.get("priority", 0)),
     )
 
 
@@ -546,7 +550,9 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
     indent = 2 if status else 5
     layout = None
     if printer.stdout_is_terminal():
-        layout = fit_usage_layout(indent, bar_blocks(view), beside=beside)
+        settings = load_settings(paths.get_backup_root())
+        layout = fit_usage_layout(indent, bar_blocks(view), settings.threshold,
+                                  settings.weekly_threshold, beside)
     mode = load_ui_settings(paths.get_backup_root()).org_tag
     emails = [acc.email for acc in cards]
     if not status:
