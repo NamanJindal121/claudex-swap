@@ -48,6 +48,7 @@ def api(key="test-only-key"):
 @pytest.fixture
 def store(temp_home, monkeypatch):
     monkeypatch.setattr("claude_swap.codex.daemon.running", lambda: False)
+    monkeypatch.setattr("claude_swap.codex.store._RENEWAL_WAIT_S", 0.1)
     home = temp_home / "codex-home"
     home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(home))
@@ -179,6 +180,121 @@ def test_failed_switch_rolls_back_and_recovers_crash(store, pair, monkeypatch):
     with store.locked():
         assert not store.journal.exists()
         assert staged.read_bytes() == before
+
+
+def codex_renewal(store, change):
+    """Save a renewal as Codex 0.179.0 does (login/src/auth/storage_commit.rs,
+    ``rotate_grant``): in the live login or else in ``other_sessions``, wherever the
+    login it renewed still is. Otherwise the new tokens are gone. Returns the thread."""
+    path = store.home / "auth.json"
+    sent = json.loads(path.read_bytes())["tokens"]
+
+    def save():
+        deadline = time.time() + 5
+        while Login.parse(json.dumps(json.loads(path.read_bytes()) | {"other_sessions": []}).encode()
+                          ).workspace == sent["account_id"] and time.time() < deadline:
+            time.sleep(0.01)
+        with FileLock(store.home / "auth.lock"), FileLock(store.home / "auth.json.lock"):
+            doc = json.loads(path.read_bytes())
+            for login in [doc, *doc.get("other_sessions", [])]:
+                if login["tokens"] == sent:
+                    login["tokens"] = sent | change
+                    atomic_write_bytes(path, json.dumps(doc).encode())
+                    return
+
+    thread = threading.Thread(target=save)
+    thread.start()
+    return thread
+
+
+@pytest.fixture
+def due(store, pair):
+    """The pair, with a live login that Codex is about to renew."""
+    (store.home / "auth.json").write_bytes(chat("one", expires=int(time.time()) + 60))
+    return pair
+
+
+def test_switch_during_a_renewal_keeps_the_new_login(store, due, monkeypatch):
+    monkeypatch.setattr("claude_swap.codex.store._RENEWAL_WAIT_S", 10, raising=False)
+    first, second = due
+    incoming = json.loads(Login.read(store.profile(second.uid)).raw)
+    new = json.loads(chat("one", refresh="renewed"))["tokens"]
+    codex = codex_renewal(store, new)
+    store.switch("2")
+    codex.join()
+    saved = json.loads(Login.read(store.profile(first.uid)).raw)
+    assert saved["tokens"] == new
+    assert "cswap" not in saved and saved["future_field"] == [1, 2]
+    assert json.loads((store.home / "auth.json").read_bytes()) == incoming
+    assert not store.journal.exists()
+    store.switch("1")
+    assert b"renewed" in Login.read(store.home).raw
+
+
+def test_switch_waits_only_if_codex_may_be_renewing(store, pair, monkeypatch):
+    waits = Mock(side_effect=store._catch_renewal)
+    monkeypatch.setattr(store, "_catch_renewal", waits)
+    before = Login.read(store.profile(pair[1].uid)).raw
+    store.switch("2")
+    assert not waits.called and Login.read(store.home).raw == before
+    store.switch("1")
+    # No renewal arrives: both logins are as they were.
+    old = chat("one", expires=1)
+    (store.home / "auth.json").write_bytes(old)
+    store.switch("2")
+    assert waits.called and not store.journal.exists()
+    assert Login.read(store.profile(pair[0].uid)).raw == old
+    assert json.loads(Login.read(store.home).raw) == json.loads(before)
+    # Codex doesn't look beside an API key.
+    signin(monkeypatch, store, api(), "key")
+    (store.home / "auth.json").write_bytes(chat("two", expires=1))
+    waits.reset_mock()
+    store.switch("key")
+    assert not waits.called and Login.read(store.home).raw == api()
+
+
+@pytest.mark.parametrize("raw, due", [
+    (chat(expires=1), True), (chat(expires=int(time.time()) + 3600), False),
+    (chat(expires=1, refresh=""), False), (api(), False),
+    (chat(expires="none"), True),  # last renewed in November
+    (chat(expires="none").replace(b"2026-11-05", b"2999-01-01"), False),
+    (chat(expires="none").replace(b"2026-11-05T00:00:00Z", b"?"), False),
+], ids=["expired", "fresh", "no refresh token", "API key", "old", "recent", "unknown"])
+def test_when_codex_renews_a_login(raw, due):
+    assert Login.parse(raw).renewal_due is due
+
+
+def test_next_command_finishes_an_interrupted_wait(store, due, monkeypatch):
+    first, _ = due
+    with monkeypatch.context() as patch:
+        # Stopped while waiting, and unable to clean up.
+        patch.setattr(store, "_collect", Mock(side_effect=LockError))
+        store.switch("2")
+    live = store.home / "auth.json"
+    doc = json.loads(live.read_bytes())
+    doc["other_sessions"][0]["tokens"]["refresh_token"] = "renewed"
+    live.write_text(json.dumps(doc))
+    with store.locked():
+        assert not store.journal.exists()
+    assert b"renewed" in Login.read(store.profile(first.uid)).raw
+    assert Login.read(store.home).workspace == "two"
+
+
+def test_signing_out_while_a_switch_waits_leaves_nothing_stuck(store, due, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _s: (store.home / "auth.json").unlink(missing_ok=True))
+    store.switch("2")
+    assert not store.journal.exists()
+    with store.locked():
+        assert Login.read(store.profile(due[0].uid))
+
+
+def test_second_login_added_in_codex_is_left_alone(store, pair):
+    live = store.home / "auth.json"
+    doc = json.loads(live.read_bytes()) | {"other_sessions": [json.loads(chat("three"))]}
+    live.write_text(json.dumps(doc))
+    store.journal.write_text(json.dumps({"action": "collect", "uid": pair[1].uid}))
+    with store.locked():
+        assert json.loads(live.read_bytes()) == doc
 
 
 def test_codex_writer_lock_blocks_switch(store, pair):

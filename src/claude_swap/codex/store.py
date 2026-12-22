@@ -4,6 +4,11 @@ There is no cached active pointer. Read the live identity every time. Under
 cswap's index lock and Codex's write locks, stage the outgoing login, then
 rename the target auth.json directly over the live one. That rename commits
 both ownership changes. The journal contains only IDs, not another token.
+
+Codex takes no lock while it renews a login, so a switch can land in the middle.
+Codex then stores the new tokens where it finds the old ones: in the live login,
+or in ``other_sessions`` beside it. So if Codex may be renewing the outgoing
+login, the switch leaves a copy there for a moment and then takes it out again.
 """
 
 from __future__ import annotations
@@ -19,12 +24,17 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, is_link
 from claude_swap.locking import FileLock
 from claude_swap.process_detection import is_pid_alive
 
 from . import CodexError, codex_home, refresh
 from .auth import Login, check_storage, read_config
+
+# How long a switch waits for a renewal that Codex may have started. It usually takes
+# about a second. Codex 0.179.0 gives up after 45, too long to hold up a switch.
+_RENEWAL_WAIT_S = 5
 
 
 @dataclass
@@ -102,6 +112,11 @@ def sign_in_again(numbers: list) -> str:
     return "Log in again with: " + " or ".join(f"cswap codex login {n}" for n in numbers)
 
 
+def _same_tokens(doc: dict, login: Login) -> bool:
+    new, old = doc["tokens"], json.loads(login.raw)["tokens"]
+    return all(new.get(name) == old.get(name) for name in ("access_token", "refresh_token"))
+
+
 class Store:
     def __init__(self) -> None:
         self.home = codex_home()
@@ -125,7 +140,8 @@ class Store:
     def locked(self):
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         _private_dir(self.root)
-        with _lock(self.root / "accounts.lock"):
+        # Outlasts a switch that waits for a renewal.
+        with _lock(self.root / "accounts.lock", timeout=_RENEWAL_WAIT_S + 2):
             # Do not race a development build operating on this same store.
             if self._reservation.exists():
                 lease = _read_json(self._reservation)
@@ -304,6 +320,10 @@ class Store:
                     self._save()
                 self.journal.unlink()
             return
+        if isinstance(txn, dict) and txn.get("action") == "collect":
+            with self._profile_locks(txn.get("uid")):
+                self._collect(txn.get("uid"))
+            return
         if not isinstance(txn, dict) or not {"from", "to"} <= txn.keys():
             raise CodexError("Invalid Codex switch journal.")
         old, new = txn["from"], txn["to"]
@@ -366,7 +386,8 @@ class Store:
     def switch(self, target: str | None = None, *, expected: str | None = None) -> Account:
         self.switched = False
         check_storage(self.home)
-        with self.locked(), _auth_locks(self.home):
+        with self.locked(), ExitStack() as native:
+            native.enter_context(_auth_locks(self.home))
             live = Login.read(self.home)
             old = live.uid if live else None
             if old and not any(a.uid == old for a in self.accounts):
@@ -400,8 +421,63 @@ class Store:
                     self._recover_switch(old, account.uid)
                     raise
                 self.switched = True
-                self.journal.unlink()
+                if live and live.renewal_due and incoming.access:  # not for an API key
+                    self._catch_renewal(live, native)
+                else:
+                    self.journal.unlink()
                 return account
+
+    def _catch_renewal(self, login: Login, native: ExitStack) -> None:
+        """Keep the new tokens if Codex is renewing the outgoing login right now.
+
+        Nothing here can fail the switch, which is done. What stays unfinished
+        is in the journal, and the next command finishes it.
+        """
+        path = self.home / "auth.json"
+        with suppress(ClaudeSwitchError, OSError):
+            atomic_write_text(self.journal, json.dumps({"action": "collect", "uid": login.uid}),
+                              follow_symlinks=False)
+            doc = _read_json(path)
+            doc["other_sessions"] = [json.loads(login.raw) | {"cswap": True}]
+            atomic_write_text(path, json.dumps(doc, indent=2), follow_symlinks=False)
+            native.close()  # Codex needs these locks to save
+            try:
+                until = time.monotonic() + _RENEWAL_WAIT_S
+                while time.monotonic() < until:
+                    with suppress(CodexError, OSError):  # Windows: the file is being replaced
+                        copy = self._copy()[1]
+                        if not copy or not _same_tokens(copy, login):
+                            break
+                    time.sleep(0.05)
+            finally:
+                with _auth_locks(self.home):
+                    self._collect(login.uid)
+
+    def _copy(self) -> tuple[dict, dict | None]:
+        """The live file, and the outgoing login that a switch left in it."""
+        path = self.home / "auth.json"
+        doc = _read_json(path) if path.exists() else {}
+        others = doc.get("other_sessions") if isinstance(doc, dict) else None
+        if isinstance(others, list) and len(others) == 1 and isinstance(others[0], dict):
+            return doc, others[0] if others[0].get("cswap") else None
+        return doc, None
+
+    def _collect(self, uid: str) -> None:
+        """Take the outgoing login out of the live file, and save it if Codex renewed
+        it. The caller holds the write locks of both homes."""
+        doc, copy = self._copy()
+        if copy:
+            del copy["cswap"], doc["other_sessions"]
+            saved, renewed = Login.read(self.profile(uid)), json.dumps(copy, indent=2)
+            changed = saved and saved.uid == uid and not _same_tokens(copy, saved)
+            if changed:
+                # Kept here first, so it is never only in memory.
+                self._note_renewal(saved, renewed=renewed)
+            atomic_write_text(self.home / "auth.json", json.dumps(doc, indent=2), follow_symlinks=False)
+            if changed:
+                with suppress(refresh.Unsaved, OSError):  # the next check saves it
+                    self._save_renewed(saved, renewed)
+        self.journal.unlink()
 
     def edit(self, target: str, action: str, alias: str = "", *, expected: str | None = None) -> Account:
         with self.locked():
