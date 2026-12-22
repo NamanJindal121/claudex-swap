@@ -26,7 +26,7 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
-from claude_swap.models import AccountsSnapshot
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.tui.widgets import AccountItem, AccountsPanel, CodexItem, MenuItem
 
 if TYPE_CHECKING:
@@ -58,6 +58,8 @@ class DashboardScreen(Screen):
         super().__init__()
         # Stack of (title, entries); depth 1 = root menu.
         self._menu_stack: list[tuple[str, MenuEntries]] = []
+        # The accounts an open menu names, by number: what its rows act on.
+        self._listed: dict[str, AccountSnapshot] = {}
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(id="accounts-panel")
@@ -93,15 +95,20 @@ class DashboardScreen(Screen):
             _BACK,
         ]
 
-    def _remove_entries(self) -> MenuEntries:
+    def _list_accounts(self) -> tuple[AccountSnapshot, ...]:
         snap = self.app.snapshot
+        accounts = snap.accounts if snap else ()
+        self._listed = {acc.number: acc for acc in accounts}
+        return accounts
+
+    def _remove_entries(self) -> MenuEntries:
         entries: MenuEntries = [
             (
                 f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
                 + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
                 f"remove:{acc.number}",
             )
-            for acc in (snap.accounts if snap else ())
+            for acc in self._list_accounts()
         ]
         entries.append(_BACK)
         return entries
@@ -109,9 +116,8 @@ class DashboardScreen(Screen):
     def _disable_entries(self) -> MenuEntries:
         """One row per account, labelled with its current state and the action
         selecting it will take (enable a disabled one, disable an active one)."""
-        snap = self.app.snapshot
         entries: MenuEntries = []
-        for acc in (snap.accounts if snap else ()):
+        for acc in self._list_accounts():
             name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
             action = "→ enable" if acc.disabled else "→ disable"
             state = "  (disabled)" if acc.disabled else ""
@@ -175,13 +181,7 @@ class DashboardScreen(Screen):
         elif action_id == "remove-menu":
             await self._push_menu("remove account", self._remove_entries())
         elif action_id.startswith("remove:"):
-            number = action_id.split(":", 1)[1]
-            snap = app.snapshot
-            email = next(
-                (a.email for a in (snap.accounts if snap else ()) if a.number == number),
-                "?",
-            )
-            app.confirm_remove(number, email)
+            app.confirm_remove(self._listed[action_id.split(":", 1)[1]])
         elif action_id == "theme-menu":
             await self._push_menu("theme", self._theme_entries())
         elif action_id.startswith("theme:"):
@@ -192,8 +192,7 @@ class DashboardScreen(Screen):
         elif action_id == "disable-menu":
             await self._push_menu("disable / enable", self._disable_entries())
         elif action_id.startswith("disable:"):
-            number = action_id.split(":", 1)[1]
-            app.do_toggle_disabled(number)
+            app.do_toggle_disabled(self._listed[action_id.split(":", 1)[1]])
             await self._pop_menu()
         else:
             actions[action_id]()
@@ -346,7 +345,7 @@ class SwitchScreen(AccountListScreen):
         if isinstance(item, CodexItem):
             self.app.do_switch_codex(item.number, item.uid)
         elif isinstance(item, AccountItem):
-            self.app.do_switch(item.number)
+            self.app.do_switch(item.acc)
         else:
             return
         self.app.pop_screen()
@@ -437,7 +436,7 @@ class WatchScreen(AccountListScreen):
         if isinstance(item, CodexItem):
             self.app.do_switch_codex(item.number, item.uid)
         elif isinstance(item, AccountItem):
-            self.app.do_switch(item.number)
+            self.app.do_switch(item.acc)
         else:
             return
         self._set_selecting(False)  # stay here, keep watching
