@@ -21,6 +21,7 @@ from claude_swap.models import (
 from claude_swap.printer import (
     abbreviate_path,
     accent,
+    bold_accent,
     bolded,
     dimmed,
     error,
@@ -2594,7 +2595,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         codex_view = pool.submit(codex_cli.snapshot, status=args.status, internal=not args.json)
         pool.shutdown(wait=False)
         if not args.json:
-            print(bolded("Claude Code"))
+            print(bold_accent("Claude Code"))
     try:
         switcher = ClaudeAccountSwitcher(
             debug=args.debug, interactive=_person_at_terminal(args)

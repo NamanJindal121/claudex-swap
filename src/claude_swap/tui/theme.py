@@ -23,6 +23,8 @@ from claude_swap.usage_bars import (  # noqa: F401  (re-exported)
     CRIT_PCT,
     FOREGROUND,
     FOREGROUND_LIGHT,
+    INFO,
+    INFO_LIGHT,
     MUTED,
     MUTED_LIGHT,
     PANEL,
@@ -62,6 +64,7 @@ CSWAP_DARK = Theme(
         "block-cursor-foreground": FOREGROUND,
         "block-cursor-text-style": "none",
         "track": TRACK,
+        "info": INFO,
     },
 )
 
@@ -84,5 +87,6 @@ CSWAP_LIGHT = Theme(
         "block-cursor-foreground": FOREGROUND_LIGHT,
         "block-cursor-text-style": "none",
         "track": TRACK_LIGHT,
+        "info": INFO_LIGHT,
     },
 )

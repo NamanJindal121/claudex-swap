@@ -442,7 +442,11 @@ class AccountsPanel(Static):
         view = self.app.codex_view
         if not self._show_minis or not view:
             return claude
-        result = Text.assemble(("Claude Code\n", "bold"), claude, ("\n\nCodex", "bold"))
+        palette = Palette.from_theme(self.app.current_theme)
+        result = Text.assemble(
+            ("Claude Code\n", f"bold {palette.accent}"), claude,
+            ("\n\nCodex", f"bold {palette.for_codex().accent}"),
+        )
         if view.get("error"):
             result.append("\n" + view["error"], style="dim")
         if view.get("warning"):
@@ -473,6 +477,8 @@ class AccountsPanel(Static):
     def _account_panel(self, accounts: tuple[AccountSnapshot, ...], *, codex: bool = False) -> Text:
         app: "CswapApp" = self.app  # type: ignore[assignment]
         palette = Palette.from_theme(app.current_theme)
+        if codex:
+            palette = palette.for_codex()
         emails = [acc.email for acc in accounts]
 
         def show_tag(acc: AccountSnapshot) -> bool:
@@ -542,20 +548,24 @@ class AccountCard(Static):
     def render(self) -> Text:
         width = self.size.width or 80
         acc = self._acc
+        palette = Palette.from_theme(self.app.current_theme)
         if self._codex:
-            # A provider badge stays visible even when the section has scrolled offscreen.
-            from dataclasses import replace
-
-            tag = "Codex"
+            palette = palette.for_codex()
             emails = [row["email"] for row in (self.app.codex_view or {}).get("accounts", [])]
-            if acc.org_name and org_tag_shown(self.app.org_tag, acc.email, emails):
-                tag += f" · {acc.org_name}"
-            acc = replace(acc, org_name=tag)
+            show_tag = bool(acc.org_name) and org_tag_shown(self.app.org_tag, acc.email, emails)
+        else:
+            show_tag = self.app.tag_shown(acc)
         return fitted_card_text(
             acc, width, width, threshold=self._threshold,
-            palette=Palette.from_theme(self.app.current_theme),
-            show_tag=self._codex or self.app.tag_shown(acc),
+            palette=palette, show_tag=show_tag,
         )
+
+
+class ServiceHeading(ListItem):
+    """Names the service of the cards below it. Disabled, so the cursor skips it."""
+
+    def __init__(self, title: str, *, classes: str | None = None) -> None:
+        super().__init__(Static(title), classes=classes, disabled=True)
 
 
 class AccountItem(ListItem):
@@ -565,10 +575,12 @@ class AccountItem(ListItem):
         super().__init__(AccountCard(acc))
         self.number = acc.number
         self.acc = acc
+        self.active = acc.is_active
 
     def set_account(self, acc: AccountSnapshot) -> None:
         self.number = acc.number
         self.acc = acc
+        self.active = acc.is_active
         self.query_one(AccountCard).set_account(acc)
 
 
@@ -578,11 +590,13 @@ class CodexItem(ListItem):
     def __init__(self, row: dict) -> None:
         self.number = row["number"]
         self.uid = row["uid"]
+        self.active = row["active"]
         super().__init__(AccountCard(codex_views.card(row), codex=True))
 
     def set_row(self, row: dict) -> None:
         self.number = row["number"]
         self.uid = row["uid"]
+        self.active = row["active"]
         self.query_one(AccountCard).set_account(codex_views.card(row))
 
 
@@ -594,4 +608,10 @@ class MenuItem(ListItem):
         if muted:
             item.add_class("menu-item-muted")
         super().__init__(item)
+        self.label = label
         self.action_id = action_id
+
+    def show(self, text: str, blocked: str | None = None) -> None:
+        """Show ``text``; with a ``blocked`` reason, greyed out and skipped by the cursor."""
+        self.disabled = blocked is not None
+        self.query_one(Static).update(f"{text}  {blocked}" if blocked else text)

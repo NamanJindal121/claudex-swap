@@ -118,6 +118,8 @@ def make_layout(
         palette = Palette.LIGHT
     else:
         palette = Palette.DARK
+    if printer.codex_accent_active():
+        palette = palette.for_codex()
     return BarLayout(
         palette=palette,
         columns=shutil.get_terminal_size((100, 24)).columns,

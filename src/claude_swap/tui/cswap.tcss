@@ -60,12 +60,27 @@ Screen {
     border-left: thick $primary;
 }
 
+#accounts CodexItem.-highlight,
+#accounts:focus CodexItem.-highlight {
+    border-left: thick $info;
+}
+
+#accounts ServiceHeading {
+    margin: 2 0 0 0;
+    color: $primary;
+    text-style: bold;
+}
+
+#accounts ServiceHeading:first-child { margin: 0; }
+#accounts ServiceHeading.codex { color: $info; }
+
 #accounts ListItem.flash {
     background: $panel;
 }
 
 MenuItem Static { color: $foreground; }
 MenuItem Static.menu-item-muted { color: $secondary; }
+MenuItem:disabled Static { color: $secondary; }
 
 /* -- switch / watch screens --------------------------------------------------- */
 

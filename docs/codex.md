@@ -22,7 +22,7 @@ No live login yet? Skip `add`, use `cswap codex login --alias personal`, then `c
 
 `cswap` marks the active login **on disk**. Codex can reuse a shared app server that still has the previous login in memory, even after you quit the terminal UI. To check the disk login without disturbing existing sessions, run `codex --no-daemon` and use `/status` before sending a prompt.
 
-After saving any active work, run `codex app-server daemon restart` to reload the login for normal launches. Interactive switches offer to restart a running server; declining leaves the selection on disk. `cswap codex switch work --restart-daemon` opts in without a prompt. A restart can interrupt other clients. List and status warn if the login file appears newer than the server socket; this is a hint, not a live account check.
+After saving any active work, run `codex app-server daemon restart` to reload the login for normal launches. Interactive switches offer to restart a running server; declining leaves the selection on disk. Choosing the login already in use changes nothing, and offers a restart only if the server may still hold an older one. `cswap codex switch work --restart-daemon` opts in without a prompt. A restart can interrupt other clients. List and status warn if the login file appears newer than the server socket; this is a hint, not a live account check.
 
 ## Choosing an account
 
@@ -40,7 +40,7 @@ Slots and aliases are local to each provider. Use a number, alias, or exact emai
 
 `list`, `status`, `alias`, the dashboard and `watch` show Claude first and Codex second once Codex is configured. Use `cswap claude list` or `cswap codex list` for one service. Both prefixes work with `status`, `alias`, `add`, `login`, `switch`, `remove`, `enable`, `disable` and `run`. Scripts can still use `--provider claude` or `--provider codex` with `list`, `status`, `alias`, `switch`, `remove`, `enable` and `disable`.
 
-Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard press `s`, choose a Codex row and press Enter. The same keys switch accounts from `watch`. The dashboard's add, remove, disable and auto-switch controls are for Claude; use the Codex commands above for those account changes. Claude's auto-switch, menu bar, import/export, purge and directory mappings remain Claude-only.
+Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard or `watch` press `s`, choose a Codex row and press Enter. `s` is offered only when there is another account to switch to. The dashboard's add, remove, disable and auto-switch controls are for Claude, and say so while Codex accounts are listed; use the Codex commands above for those account changes. Claude's auto-switch, menu bar, import/export, purge and directory mappings remain Claude-only.
 
 ## Usage
 
