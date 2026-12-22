@@ -356,6 +356,13 @@ class TestFormatting:
             assert tui_data.sentinel_label(sentinel) == note
         assert tui_data.sentinel_label("unknown state") == "unknown state"
 
+    def test_the_sign_in_command_fits_a_dashboard_row_of_80_columns(self):
+        from claude_swap.tui.widgets import mini_account_text
+
+        acc = make_account(2, entry=UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED))
+        row = mini_account_text(acc, time.time(), show_tag=False).plain
+        assert row.endswith("run: cswap login 2") and len(row) <= 80
+
     def test_sentinel_card_shows_last_seen_like_cswap_list(self):
         # A sentinel is a live overlay — the entry can still carry the last
         # good measurement, and `cswap list` prints it as a "last seen" line.
@@ -1516,7 +1523,12 @@ class TestDashboard:
         (None, "Saved Codex Account-3 (new)"), (KeyboardInterrupt, "Nothing was changed"),
         (FileNotFoundError, "Check that it is installed"),
     ])
-    async def test_codex_sign_in_hands_over_the_terminal(self, tmp_path, monkeypatch, error, says):
+    @pytest.mark.parametrize("entry, method", [
+        ("add-codex-signin", None), ("add-codex-device", "--device-auth"),
+    ])
+    async def test_codex_sign_in_hands_over_the_terminal(
+        self, tmp_path, monkeypatch, error, says, entry, method
+    ):
         import contextlib
 
         from textual.widgets import Static
@@ -1533,7 +1545,7 @@ class TestDashboard:
             suspended.pop()
 
         def login(self, *args):
-            assert suspended
+            assert suspended and args == (None, "", method, None)
             if error:
                 raise error
             return Account(3, "0" * 64, "", "", alias="new")
@@ -1544,10 +1556,33 @@ class TestDashboard:
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
             await menu_select(pilot, "add-menu")
-            await menu_select(pilot, "add-codex-signin")
+            await menu_select(pilot, entry)
+            asked = str(app.screen.query_one(".modal-body", Static).render())
+            assert ("enter the code" in asked) == bool(method)
+            assert "The account you are using stays active." in asked
             await pilot.press("y")
             await settle(pilot)
             assert any(says in str(item.render()) for item in app.screen.query(Static))
+
+    @pytest.mark.parametrize("entry, command", [
+        ("add-codex-signin", "cswap codex login"),
+        ("add-codex-device", "cswap codex login --device-auth"),
+    ])
+    async def test_codex_sign_in_names_its_command_where_it_cannot_run(
+        self, tmp_path, entry, command
+    ):
+        """The test terminal can't be handed over, like some real ones."""
+        codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, entry)
+            await pilot.press("y")
+            await settle(pilot)
+            assert toasts(app) == [
+                (f"This terminal cannot be handed over. Run: {command}", "warning")
+            ]
 
     @pytest.mark.parametrize("saved", [True, False])
     async def test_add_menu_says_when_the_current_login_is_saved(self, tmp_path, saved):

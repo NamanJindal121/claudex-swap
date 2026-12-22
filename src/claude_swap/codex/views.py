@@ -189,6 +189,17 @@ def signed_out(row: dict) -> bool:
     return usage["state"] == "sign in again" or usage.get("note") == NO_MATCH
 
 
+def _sign_in_again(row: dict) -> str:
+    """What to run for an account that is ``signed_out``. ``cswap codex login`` leaves
+    the login in use alone, so that one is replaced by Codex itself."""
+    if row["active"]:
+        command = "codex login"
+    else:
+        command = f"cswap codex login {row['number']}" + ("" if row["workspace"] else " --with-api-key")
+    why = "renewed login doesn't match, " if row["usage"].get("note") == NO_MATCH else ""
+    return f"{why}sign in again: {command}"
+
+
 def limits(row: dict) -> dict | None:
     """The main limits in Claude's shape, or None when they can't be judged: the
     login needs a new sign-in, or the reading is too old to act on. Every main
@@ -381,15 +392,18 @@ def _measurement(reading: dict) -> dict:
     return measurement
 
 
-def _drawn(usage: dict, entry: UsageEntry) -> UsageEntry:
+def _drawn(row: dict) -> UsageEntry:
     """The entry as Claude's views draw one. What needs a new sign-in or a save is
     a note of its own, so old numbers can't hide it. Other failures are shown with them."""
+    usage, entry = row["usage"], row["entry"]
     state = usage["state"]
     if state == "API key":
         return UsageEntry(sentinel=USAGE_API_KEY)
     if entry.last_good:
         entry = replace(entry, last_good=_measurement(entry.last_good))
-    if state in ("sign in again", "renewed login not saved"):
+    if signed_out(row):
+        return replace(entry, sentinel=_sign_in_again(row))
+    if state == "renewed login not saved":
         return replace(entry, sentinel=", ".join(usage.values()))
     if state == "login expired":
         return replace(entry, last_error=", ".join(usage.values()))
@@ -408,7 +422,7 @@ def card(row: dict) -> AccountSnapshot:
         number=row["number"], email=label, alias=row["alias"] or "",
         org_name=workspace[:8], org_uuid=workspace, is_active=row["active"],
         disabled=row["disabled"], kind="oauth" if workspace else "api_key",
-        switchable=True, usage=_drawn(row["usage"], entry),
+        switchable=True, usage=_drawn(row),
         subscription_plan=plan or None,
     )
 
