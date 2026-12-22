@@ -80,6 +80,7 @@ cswap codex add --alias personal    # save the current Codex login
 cswap codex login --alias work      # sign in separately
 cswap list                          # Claude accounts and usage, then Codex
 cswap codex switch work             # activate work for the next Codex session
+cswap codex switch --strategy best  # switch to the account with the most quota left
 cswap codex run personal            # run personal separately
 ```
 
@@ -242,7 +243,7 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. The auto-switcher in it is for Claude accounts only so far. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
 <img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
