@@ -1,0 +1,573 @@
+"""The Codex proxy, against a stand-in for its plugin on this machine."""
+
+import contextlib
+import getpass
+import http.server
+import io
+import json
+import os
+import sys
+import threading
+import time
+import urllib.parse
+from unittest.mock import Mock
+
+import pytest
+
+from claude_swap import cli
+from claude_swap.codex import CodexError, proxy, views
+from tests.test_codex import invoke, pair, store, used  # noqa: F401
+from tests.test_tui import FakeSwitcher, make_account, make_app, settle, toasts
+
+
+class PluginStandIn:
+    """Answers on this machine as the ``account-switch`` plugin of a CLIProxyAPI
+    proxy, for made-up accounts."""
+
+    KEY = "stand-in-key"
+
+    def __init__(self) -> None:
+        self.accounts: list[dict] = []
+        self.selected: str | None = None
+        self.requests: list[tuple[str, str | None]] = []  # path and Authorization
+        self.reply: tuple[int, dict, bytes] | None = None  # status, headers and body for every request
+        self.hold: threading.Event | None = None  # answers wait for it
+        self.received = threading.Event()
+        self.after_switch = None  # error after committing the selection
+        stand_in = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                stand_in.answer(self)
+
+            def log_message(self, *args) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.address = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+
+    def add(self, id: str, account_id: str, email: str = "same@example.test", **more) -> None:
+        self.accounts.append({"id": id, "email": email, "accountId": account_id, "plan": "plus",
+                              "status": "ok", "retryAt": None, **more})
+
+    def answer(self, request) -> None:
+        self.requests.append((request.path, request.headers.get("Authorization")))
+        selected = self.selected
+        hold = self.hold
+        self.received.set()
+        if hold:
+            hold.wait(10)
+        status, headers, body = 200, {}, None
+        action, _, wanted = request.path.removeprefix("/v0/resource/plugins/account-switch/").partition("?account=")
+        if self.reply:
+            status, headers, body = self.reply
+        elif request.headers.get("Authorization") != f"Bearer {self.KEY}":
+            status, body = 401, b'{"error":"wrong key"}'
+        elif action == "select":
+            selected = urllib.parse.unquote(wanted)
+            if selected not in [a["id"] for a in self.accounts]:
+                status, body = 404, b'{"error":"unknown account"}'
+            else:
+                self.selected = selected
+                if self.after_switch == "timeout":
+                    self.hold = threading.Event()
+                    self.hold.wait(3)
+                elif self.after_switch == "5xx":
+                    status, body = 503, b'{"error":"unavailable"}'
+                elif self.after_switch == "disconnect":
+                    request.close_connection = True
+                    return
+        if body is None:
+            body = json.dumps({"schemaVersion": 1, "selected": selected, "accounts": self.accounts}).encode()
+        with contextlib.suppress(OSError):  # the client may have stopped waiting
+            request.send_response(status)
+            for name, value in {"Content-Length": str(len(body)), **headers}.items():
+                request.send_header(name, value)
+            request.end_headers()
+            request.wfile.write(body)
+
+
+@pytest.fixture
+def plugin(monkeypatch):
+    from claude_swap.codex import proxy
+
+    monkeypatch.setattr(proxy, "_last", None)
+    stand_in = PluginStandIn()
+    yield stand_in
+    if stand_in.hold:
+        stand_in.hold.set()
+    stand_in.server.shutdown()
+    stand_in.server.server_close()
+
+
+@pytest.fixture
+def set_up(store, pair, plugin, monkeypatch):
+    """Slot 1 "personal" (in use here) and slot 2 "office", both on the proxy, which uses 2."""
+    monkeypatch.setattr(views, "fetch_usage", lambda login: used(10, 20))
+    plugin.add("a", "one")
+    plugin.add("b", "two")
+    plugin.selected = "b"
+    proxy.save(store.root, proxy.Proxy.at(plugin.address, plugin.KEY))
+    return plugin
+
+
+def typed(monkeypatch, text):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+
+
+def run(monkeypatch, capsys, *args, fails=False):
+    """What ``cswap codex proxy`` prints. The key is never in it."""
+    if fails:
+        with pytest.raises(SystemExit) as stop:
+            invoke(monkeypatch, "codex", "proxy", *args)
+        assert stop.value.code == 1
+    else:
+        invoke(monkeypatch, "codex", "proxy", *args)
+    out, err = capsys.readouterr()
+    assert "stand-in-key" not in out + err
+    return err if fails else out
+
+
+def marks():
+    return [(row["onProxy"], row["proxyActive"]) for row in views.snapshot()["accounts"]]
+
+
+def test_without_setup_nothing_changes(store, pair, plugin, monkeypatch, capsys):
+    monkeypatch.setattr(views, "fetch_usage", lambda login: used(10, 20))
+    view = views.snapshot()
+    assert set(view) == {"schemaVersion", "activeAccountNumber", "accounts"}
+    assert not {"onProxy", "proxyActive"} & set(view["accounts"][0])
+    assert "proxy" not in views.text(views.snapshot(internal=True)).lower()
+    for args in ((), ("1",)):
+        assert "cswap codex proxy --setup" in run(monkeypatch, capsys, *args, fails=True)
+    assert "No proxy was set up" in run(monkeypatch, capsys, "--off")
+    assert plugin.requests == []
+
+
+def test_setup_tests_the_key_before_saving_it(store, pair, plugin, monkeypatch, capsys):
+    plugin.add("b", "two", status="limited", retryAt="2099-01-01T00:00:00Z")
+    plugin.add("x", "three", "other@example.test", status="signed-out")
+    plugin.selected = "b"
+    typed(monkeypatch, "wrong\n")
+    assert "refused its key" in run(monkeypatch, capsys, "--setup", plugin.address, fails=True)
+    assert proxy.load(store.root) is None
+
+    typed(monkeypatch, plugin.KEY + "\n")
+    out = run(monkeypatch, capsys, "--setup", plugin.address + "/")
+    assert "  2: office (same@example.test) (in use) · Plus · at its limit until " in out
+    assert "  -: other@example.test · Plus · signed out on the proxy · only on the proxy" in out
+    saved = store.root / "proxy.json"
+    assert json.loads(saved.read_text()) == {"address": plugin.address, "key": plugin.KEY}
+    if os.name != "nt":
+        assert saved.stat().st_mode & 0o077 == 0
+    assert plugin.KEY not in repr(proxy.load(store.root))
+
+    assert "forgotten" in run(monkeypatch, capsys, "--off")
+    assert not saved.exists()
+
+
+@pytest.mark.parametrize("address, says", [
+    ("http://proxy.example.com", "unprotected"),
+    ("http://localhost.example.com", "unprotected"),
+    ("proxy.example.com", "starting with https"),
+    ("ftp://localhost", "starting with https"),
+    ("https://", "starting with https"),
+    ("https://proxy.example.com:port", "starting with https"),
+    ("https://proxy.example.com/a b", "starting with https"),
+    ("", "starting with https"),
+    ("https://me:pass@proxy.example.com", "plain address"),
+    ("https://proxy.example.com/?key=1", "plain address"),
+])
+def test_setup_refuses_addresses_the_key_is_not_safe_with(store, monkeypatch, capsys, address, says):
+    monkeypatch.setattr(proxy.Proxy, "_get", lambda *args: pytest.fail("sent a request"))
+    typed(monkeypatch, "stand-in-key")
+    assert says in run(monkeypatch, capsys, "--setup", address, fails=True)
+    assert not (store.root / "proxy.json").exists()
+
+
+def test_list_marks_the_account_the_proxy_uses(store, set_up):
+    set_up.add("x", "three", "other@example.test")
+    view = views.snapshot()
+    assert view["proxy"] == {"state": "ok", "selected": "2", "selectedOnlyOnProxy": False}
+    assert marks() == [(True, False), (True, True)]
+    assert not {"proxyNote", "proxyOnly"} & set(view)
+    lines = views.text(views.snapshot(internal=True)).splitlines()
+    assert [line for line in lines if "proxy" in line] == [
+        "  2: office (same@example.test) [two] (proxy)",
+        "  -: other@example.test  · only on the proxy",
+    ]
+    set_up.selected = "x"
+    view = views.snapshot()
+    assert view["proxy"] == {"state": "ok", "selected": None, "selectedOnlyOnProxy": True}
+    assert marks() == [(True, False), (True, False)]
+    assert "  -: other@example.test (proxy)" in views.text(views.snapshot(internal=True))
+
+
+@pytest.mark.parametrize("email, account_id", [
+    ("same@example.test", "another"), ("colleague@example.test", "two"),
+    ("same@example.test", ""), ("", "two"), (None, "two"), ("same@example.test", None),
+])
+def test_an_account_matches_by_email_and_account_id_together(store, set_up, email, account_id):
+    set_up.accounts[1].update(email=email, accountId=account_id)
+    assert marks() == [(True, False), (False, False)]
+    view = views.snapshot(internal=True)
+    assert [a["email"] for a in view["proxyOnly"]] == [email or "ChatGPT"]
+
+
+@pytest.mark.parametrize("name", ["1", "PERSONAL"])
+def test_switching_the_proxy_leaves_this_computer_alone(store, set_up, monkeypatch, capsys, name):
+    before = (store.home / "auth.json").read_bytes()
+    views.snapshot(reuse_s=60)
+    assert "now uses Codex Account-1 (personal)" in run(monkeypatch, capsys, name)
+    assert set_up.selected == "a"
+    # A list that may reuse an answer has the new one.
+    assert views.snapshot(reuse_s=60)["proxy"]["selected"] == "1"
+    del set_up.requests[:]
+    assert "already uses Codex Account-1 (personal)" in run(monkeypatch, capsys, name)
+    assert not any("select" in path for path, _ in set_up.requests)
+    assert (store.home / "auth.json").read_bytes() == before
+
+
+def test_naming_an_account_the_proxy_can_or_cannot_use(store, set_up, monkeypatch, capsys):
+    set_up.add("id with/odd&signs", "three", "other@example.test")
+    assert "now uses other@example.test" in run(monkeypatch, capsys, "Other@example.test")
+    assert set_up.selected == "id with/odd&signs"
+    assert "Multiple" in run(monkeypatch, capsys, "same@example.test", fails=True)
+    assert "Unknown" in run(monkeypatch, capsys, "nobody", fails=True)
+    del set_up.accounts[1]
+    says = run(monkeypatch, capsys, "2", fails=True)
+    assert "Codex Account-2 (office) isn't on the proxy" in says
+    assert set_up.selected == "id with/odd&signs"
+
+
+def test_a_redirect_never_gets_the_key(store, set_up, monkeypatch, capsys):
+    elsewhere = PluginStandIn()
+    try:
+        set_up.reply = 302, {"Location": elsewhere.address + "/v0/resource/plugins/account-switch/accounts"}, b""
+        assert "on to another address" in run(monkeypatch, capsys, fails=True)
+        assert elsewhere.requests == []
+    finally:
+        elsewhere.server.shutdown()
+        elsewhere.server.server_close()
+
+
+def test_a_web_proxy_never_sees_a_request_to_this_machine(set_up, monkeypatch):
+    for name in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    assert views.snapshot()["proxy"]["state"] == "ok"
+    assert set_up.requests == [
+        ("/v0/resource/plugins/account-switch/accounts", f"Bearer {set_up.KEY}")]
+
+
+@pytest.mark.parametrize("reply, says", [
+    ((404, {}, b"not found"), "no account-switch plugin"),
+    ((500, {}, b""), "HTTP 500"),
+    ((500, {}, b'{"error":"bad key stand-in-key"}'), "bad key …"),
+    ((500, {}, b'{"error":"\\u001b[2J"}'), "HTTP 500"),
+    ((200, {}, b"<html>"), "can't be read"),
+    ((200, {}, b"[]"), "another version of cswap"),
+    ((200, {}, b'{"schemaVersion":2,"selected":null,"accounts":[]}'), "another version of cswap"),
+])
+def test_other_answers_are_named(set_up, monkeypatch, capsys, reply, says):
+    set_up.reply = reply
+    assert says in run(monkeypatch, capsys, fails=True)
+    assert views.snapshot()["proxy"] == {"state": "unreachable", "selected": None, "selectedOnlyOnProxy": False}
+
+
+@pytest.mark.parametrize("problem, state, note", [
+    ("key", "refused", "refused its key"), ("gone", "unreachable", "can't be reached"),
+    ("file", "unreachable", "Cannot read the saved proxy"),
+])
+def test_a_list_says_in_one_line_why_the_mark_is_missing(store, set_up, problem, state, note):
+    if problem == "key":
+        proxy.save(store.root, proxy.Proxy.at(set_up.address, "old"))
+    elif problem == "gone":
+        set_up.server.shutdown()
+        set_up.server.server_close()
+    else:
+        (store.root / "proxy.json").write_text("{")
+    view = views.snapshot()
+    assert view["proxy"] == {"state": state, "selected": None, "selectedOnlyOnProxy": False}
+    assert marks() == [(None, None)] * 2
+    lines = views.text(views.snapshot(internal=True)).splitlines()
+    assert [note in line for line in lines].count(True) == 1 and "(proxy)" not in "".join(lines)
+
+
+def test_a_slow_proxy_holds_a_list_up_only_for_a_moment(set_up, monkeypatch):
+    # Simulate a DNS lookup that outlasts the socket timeout.
+    original = proxy.Proxy.accounts
+    monkeypatch.setattr(proxy.Proxy, "accounts", lambda self, timeout: original(self, 8))
+    monkeypatch.setattr(proxy, "WAIT_S", 0.3)
+    set_up.hold = threading.Event()
+    began = time.monotonic()
+    view = views.snapshot(reuse_s=60)
+    assert time.monotonic() - began < 3
+    assert view["proxy"]["state"] == "unreachable"
+    assert view["accounts"][0]["usage"]["state"] == "ok"
+
+
+def test_answers_are_reused_only_where_a_list_repeats(set_up):
+    for _ in range(3):
+        views.snapshot(reuse_s=60)
+    assert len(set_up.requests) == 1
+    views.snapshot()
+    assert len(set_up.requests) == 2
+    views.snapshot(status=True)
+    views.snapshot(ask_proxy=False)
+    assert len(set_up.requests) == 2
+
+
+def test_a_list_asked_for_before_a_switch_does_not_undo_its_mark(store, set_up, monkeypatch):
+    remote = proxy.load(store.root)
+    set_up.hold = threading.Event()
+    question = proxy.Question(remote, reuse=True)
+    assert set_up.received.wait(5)
+    held, set_up.hold = set_up.hold, None
+    remote.use(lambda there: there.accounts[0])
+    held.set()
+    question._thread.join(5)
+    assert question.answer().accounts.selected == "a"
+    assert views.snapshot(reuse_s=60)["proxy"]["selected"] == "1"
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "timeout", "5xx"])
+def test_a_switch_without_an_answer_is_not_called_failed_or_done(store, set_up, monkeypatch, capsys, failure):
+    assert views.snapshot(reuse_s=60)["proxy"]["selected"] == "2"
+    outstanding = proxy.ask(store.root, reuse=True)
+    set_up.after_switch = failure
+    monkeypatch.setattr(proxy, "_PATIENT_S", 0.25)
+    assert "didn't confirm" in run(monkeypatch, capsys, "1", fails=True)
+    if set_up.hold:
+        set_up.hold.set()
+    assert outstanding().state == "unreachable"
+    assert set_up.selected == "a"
+    assert views.snapshot(reuse_s=60)["proxy"]["selected"] == "1"  # asked again
+
+
+def test_choosing_an_account_for_this_computer_asks_no_proxy(set_up, monkeypatch, capsys):
+    invoke(monkeypatch, "codex", "switch", "--strategy", "best", "--json")
+    assert set_up.requests == []
+
+
+@pytest.mark.parametrize("args", [("1", "--off"), ("--off", "--setup", "https://proxy.example.com")])
+def test_only_one_thing_at_a_time(store, monkeypatch, args):
+    with pytest.raises(SystemExit) as stop:
+        invoke(monkeypatch, "codex", "proxy", *args)
+    assert stop.value.code == 2
+
+
+# --- dashboard ---------------------------------------------------------------
+
+
+def shown(app):
+    """The first line of every account on the open list."""
+    from claude_swap.tui.widgets import AccountCard, ProxyLine
+
+    return [card.render().plain.splitlines()[0].strip() for card in app.screen.query("AccountCard, ProxyLine")
+            if isinstance(card, (AccountCard, ProxyLine))]
+
+
+def offered(app):
+    enabled = any(active.binding.action == "use_on_proxy" and active.enabled
+                  for active in app.screen.active_bindings.values())
+    assert enabled == any(key.key == "p" for key in app.screen.query("FooterKey"))
+    return enabled
+
+
+async def highlight(pilot, key):
+    from textual.widgets import ListView
+
+    screen = pilot.app.screen
+    screen.query_one("#accounts", ListView).index = next(
+        i for i, number in enumerate(screen._numbers) if number.startswith(key))
+    await pilot.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", ["switch", "watch"])
+async def test_p_switches_the_proxy_and_stays_on_the_page(store, pair, set_up, tmp_path, page):
+    set_up.add("x", "three", "other@example.test")
+    login = (store.home / "auth.json").read_bytes()
+    app = make_app(FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path))
+    async with app.run_test(size=(100, 50)) as pilot:
+        await settle(pilot)
+        await pilot.press(*("s" if page == "switch" else "ws"))
+        await settle(pilot)
+        screen = app.screen
+        assert "● proxy" in shown(app)[3] and "● proxy" not in shown(app)[2]
+        assert shown(app)[4] == "-  other@example.test   only on the proxy"
+        assert not offered(app)  # a Claude account
+        await pilot.press("p")
+        await settle(pilot)
+        assert set_up.selected == "b" and toasts(app) == []
+
+        await highlight(pilot, "codex:" + pair[0].uid)
+        assert offered(app)
+        await pilot.press("p")
+        await settle(pilot)
+        await settle(pilot)
+        assert set_up.selected == "a" and app.screen is screen
+        assert toasts(app)[-1][0] == "The proxy now uses Codex Account-1 (personal)."
+        assert "● active   ● proxy" in shown(app)[2] and "● proxy" not in shown(app)[3]
+        await pilot.press("p")
+        await settle(pilot)
+        assert toasts(app)[-1][0] == "The proxy already uses Codex Account-1 (personal)."
+
+        await highlight(pilot, "proxy:x")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert "no login on this computer" in toasts(app)[-1][0] and "cswap codex login" in toasts(app)[-1][0]
+        assert app.screen is screen and set_up.selected == "a"
+        await pilot.press("p")
+        await settle(pilot)
+        await settle(pilot)
+        assert set_up.selected == "x" and "● proxy" in shown(app)[4]
+    assert (store.home / "auth.json").read_bytes() == login
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem, says", [
+    ("gone", "can't be reached"), ("key", "refused its key"), ("missing", "isn't on the proxy"),
+])
+async def test_a_failed_proxy_switch_says_why_and_moves_no_mark(store, pair, set_up, tmp_path, problem, says):
+    from textual.widgets import Static
+
+    app = make_app(FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path))
+    async with app.run_test(size=(100, 50)) as pilot:
+        await settle(pilot)
+        await pilot.press("s")
+        await settle(pilot)
+        if problem == "gone":
+            set_up.server.shutdown()
+            set_up.server.server_close()
+        elif problem == "key":
+            set_up.reply = 401, {}, b'{"error":"wrong key"}'
+        else:
+            del set_up.accounts[0]
+        await highlight(pilot, "codex:" + pair[0].uid)
+        await pilot.press("p")
+        await settle(pilot)
+        said = " ".join(str(part.render()) for part in app.screen.query(Static))
+        assert "Switch the proxy" in said and says in said
+        await pilot.press("escape")
+        await settle(pilot)
+        assert "● proxy" in shown(app)[3] and "● proxy" not in shown(app)[2]
+    assert set_up.selected == "b"
+
+
+@pytest.mark.asyncio
+async def test_the_dashboard_shows_the_proxy_and_offers_no_key_without_one(store, set_up, tmp_path):
+    from claude_swap.tui.widgets import AccountsPanel
+
+    async def panel():
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 50)) as pilot:
+            await settle(pilot)
+            text = app.screen.query_one(AccountsPanel).render().plain
+            await pilot.press("s")
+            await settle(pilot)
+            await highlight(pilot, "codex:")
+            return text, offered(app)
+
+    text, key = await panel()
+    assert key and "● proxy" in text.split("office")[1]
+    set_up.selected = None
+    set_up.accounts = []
+    proxy.forget(store.root)
+    text, key = await panel()
+    assert not key and "proxy" not in text
+
+
+def test_email_cannot_choose_a_different_workspace(store, set_up, monkeypatch, capsys):
+    del set_up.accounts[0]
+    assert "Multiple" in run(monkeypatch, capsys, "same@example.test", fails=True)
+    store.edit("office", "remove")
+    assert "isn't on the proxy" in run(monkeypatch, capsys, "same@example.test", fails=True)
+    assert not any("select?" in path for path, _ in set_up.requests)
+
+
+def test_proxy_without_local_logins(store, plugin, monkeypatch, capsys):
+    from claude_swap.codex import configured
+
+    plugin.add("id", "one", "personal@example.org")
+    typed(monkeypatch, plugin.KEY)
+    run(monkeypatch, capsys, "--setup", plugin.address)
+    assert configured()
+    assert views.snapshot()["proxy"] == {"state": "ok", "selected": None, "selectedOnlyOnProxy": False}
+    assert "personal@example.org" in views.text(views.snapshot(internal=True))
+    assert "now uses" in run(monkeypatch, capsys, "personal@example.org")
+    assert views.snapshot()["proxy"]["selectedOnlyOnProxy"]
+
+
+def test_echoed_key_is_not_printed_or_saved(store, plugin, monkeypatch, capsys):
+    plugin.add("id", "one", plugin.KEY)
+    typed(monkeypatch, plugin.KEY)
+    assert "can't be read" in run(monkeypatch, capsys, "--setup", plugin.address, fails=True)
+    assert not proxy.load(store.root)
+
+
+def test_prompt_must_be_hidden(store, plugin, monkeypatch, capsys):
+    import warnings
+
+    def insecure(prompt):
+        warnings.warn("no echo control", getpass.GetPassWarning)
+        pytest.fail("would read a visible key")
+
+    typed(monkeypatch, "")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(getpass, "getpass", insecure)
+    assert "Cannot hide" in run(monkeypatch, capsys, "--setup", plugin.address, fails=True)
+    assert not plugin.requests
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating symlinks requires special permissions")
+def test_linked_config_is_not_used(store, set_up):
+    path = store.root / "proxy.json"
+    path.rename(store.root / "target")
+    path.symlink_to("target")
+    with pytest.raises(CodexError, match="Cannot read"):
+        proxy.load(store.root)
+    assert not set_up.requests
+    assert proxy.forget(store.root) and (store.root / "target").exists()
+
+
+def test_changed_key_does_not_reuse_the_old_answer(store, set_up):
+    assert views.snapshot(reuse_s=60)["proxy"]["state"] == "ok"
+    proxy.save(store.root, proxy.Proxy.at(set_up.address, "other-key"))
+    assert views.snapshot(reuse_s=60)["proxy"]["state"] == "refused"
+
+
+def test_combined_list_and_json(store, set_up, monkeypatch, capsys):
+    fake = Mock(sequence_file=store.index)
+    fake.list_accounts.return_value = {"accounts": [], "schemaVersion": 1}
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", Mock(return_value=fake))
+    monkeypatch.setattr(cli, "load_update_settings", lambda _: Mock(check=False))
+    invoke(monkeypatch, "list")
+    assert "office (same@example.test) [two] (proxy)" in capsys.readouterr().out
+    invoke(monkeypatch, "list", "--json")
+    result = json.loads(capsys.readouterr().out)["codex"]
+    assert result["proxy"]["selected"] == "2"
+    assert result["accounts"][1]["proxyActive"] is True
+    assert "proxy" not in views.snapshot(status=True)
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_switch_clears_the_mark_until_checked(set_up, tmp_path, monkeypatch):
+    app = make_app(FakeSwitcher([], tmp_path))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await settle(pilot)
+        await pilot.press("s")
+        await settle(pilot)
+        await highlight(pilot, "codex:")
+        set_up.after_switch = "5xx"
+        monkeypatch.setattr(app, "request_refresh", lambda: None)
+        monkeypatch.setattr(app, "_codex_refreshing", True)
+        await pilot.press("p")
+        await settle(pilot)
+        assert "didn't confirm" in toasts(app)[-1][0]
+        assert not any("● proxy" in line for line in shown(app))
+        assert set_up.selected == "a"

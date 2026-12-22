@@ -61,7 +61,9 @@ Screen {
 }
 
 #accounts CodexItem.-highlight,
-#accounts:focus CodexItem.-highlight {
+#accounts:focus CodexItem.-highlight,
+#accounts ProxyItem.-highlight,
+#accounts:focus ProxyItem.-highlight {
     border-left: thick $info;
 }
 

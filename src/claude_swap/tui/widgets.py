@@ -274,6 +274,8 @@ def account_card_text(
         text.append(f"  [{acc.display_tag}]", style=palette.muted)
     if acc.is_active:
         text.append("   ● active", style=f"bold {palette.accent}")
+    if acc.proxy_active:
+        text.append("   ● proxy", style=palette.accent)
     if acc.disabled:
         text.append("   (disabled)", style=palette.muted)
     for badge in _policy_badges(acc, "   "):
@@ -351,6 +353,16 @@ def fitted_card_text(acc: AccountSnapshot, width: int, budget: int, **kwargs) ->
     return card
 
 
+def proxy_only_text(account: dict, palette: Palette) -> Text:
+    """The one line of an account that only the Codex proxy has."""
+    text = Text(" -  ", style=palette.muted, no_wrap=True, overflow="ellipsis")
+    text.append(account["email"], style=palette.foreground)
+    if account["active"]:
+        text.append("   ● proxy", style=palette.accent)
+    text.append("   only on the proxy", style=palette.muted)
+    return text
+
+
 def _end_mini(text: Text, acc: AccountSnapshot, form: str | None, now: float, palette: Palette) -> Text:
     """Close a mini row with its ``re-login in …`` note, while the login is due."""
     note = login_segment(acc, form, now, gap="")
@@ -385,6 +397,8 @@ def mini_account_text(
         text.append(acc.email, style=palette.foreground)
     if show_tag:
         text.append(f"  [{acc.display_tag}]", style=palette.muted)
+    if acc.proxy_active:
+        text.append("  ● proxy", style=palette.accent)
     if acc.disabled:
         text.append("  (disabled)", style=palette.muted)
     for badge in _policy_badges(acc, "  "):
@@ -476,11 +490,16 @@ class AccountsPanel(Static):
             result.append("\n" + view["error"], style="dim")
         if view.get("warning"):
             result.append("\n" + view["warning"], style="dim")
+        if view.get("proxyNote"):
+            result.append("\n" + view["proxyNote"], style="dim")
         if codex_accounts:
             result.append("\n")
             result.append(self._account_panel(codex_accounts, codex=True))
-        elif not view.get("error"):
+        elif not view.get("error") and not view.get("proxyOnly"):
             result.append("\nNo managed Codex accounts.", style="dim")
+        for index, account in enumerate(view.get("proxyOnly", ())):
+            result.append("\n" if index else "\n\n")
+            result.append(proxy_only_text(account, palette.for_codex()))
         return result
 
     def _claude_panel(self) -> Text:
@@ -616,6 +635,31 @@ class CodexItem(ListItem):
         self.uid = row["uid"]
         self.active = row["active"]
         self.query_one(AccountCard).set_account(codex_views.card(row))
+
+
+class ProxyLine(Static):
+    def __init__(self, account: dict) -> None:
+        super().__init__()
+        self.account = account
+
+    def render(self) -> Text:
+        return proxy_only_text(self.account, Palette.from_theme(self.app.current_theme).for_codex())
+
+
+class ProxyItem(ListItem):
+    """An account that only the Codex proxy has: nothing here can switch to it."""
+
+    active = False
+
+    def __init__(self, account: dict) -> None:
+        self.account = account
+        super().__init__(ProxyLine(account))
+
+    def set_account(self, account: dict) -> None:
+        self.account = account
+        line = self.query_one(ProxyLine)
+        line.account = account
+        line.refresh()
 
 
 class MenuItem(ListItem):

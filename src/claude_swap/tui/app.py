@@ -24,7 +24,7 @@ from textual.reactive import reactive
 from textual.worker import WorkerState
 
 from claude_swap import codex, printer
-from claude_swap.codex import daemon, views as codex_views
+from claude_swap.codex import CodexError, daemon, proxy, views as codex_views
 from claude_swap.codex.store import Store
 from claude_swap.exceptions import SwitchError
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
@@ -179,6 +179,10 @@ class CswapApp(App):
         """Whether Codex accounts can be added: some are listed, or Codex is installed."""
         return self.codex_listed or (self._include_codex and shutil.which("codex") is not None)
 
+    @property
+    def proxy_set_up(self) -> bool:
+        return "proxy" in (self.codex_view or {})
+
     def codex_row(self, uid: str) -> dict | None:
         return next((r for r in (self.codex_view or {}).get("accounts", []) if r["uid"] == uid), None)
 
@@ -192,6 +196,10 @@ class CswapApp(App):
         snap, view = self.snapshot, self.codex_view or {}
         targets = {a.number for a in (snap.accounts if snap else ()) if a.switchable and not a.is_active}
         targets |= {"codex:" + r["uid"] for r in view.get("accounts", []) if not r["active"]}
+        # What only the proxy can switch to. The cursor starts on the others.
+        targets |= {"proxy:codex:" + r["uid"] for r in view.get("accounts", [])
+                    if r.get("onProxy") and not r["proxyActive"]}
+        targets |= {"proxy:" + a["id"] for a in view.get("proxyOnly", []) if not a["active"]}
         known = snap is not None and self._codex_known
         self.switch_targets = frozenset(targets) if targets or known else None
 
@@ -403,6 +411,44 @@ class CswapApp(App):
             return result
 
         self._start_action(f"Switch to Codex account {number}", activate)
+
+    def do_switch_proxy(self, *, row: dict | None = None, only: dict | None = None) -> None:
+        """Switch the Codex proxy to one of the listed accounts, or to one that
+        only it has."""
+        def pick(there: proxy.Accounts) -> proxy.ProxyAccount:
+            if row:
+                return proxy.login_for(there, row)
+            if account := next((a for a in there.accounts if a.id == only["id"]), None):
+                return account
+            raise CodexError("The proxy no longer has this account.")
+
+        def switch():
+            remote = proxy.load(Store().root)
+            if not remote:
+                raise CodexError(proxy.NOT_SET_UP)
+            try:
+                there, switched = remote.use(pick)
+            except proxy.ProxyError as exc:
+                if not exc.sent:
+                    raise
+                self.call_from_thread(self._show_proxy, proxy.UNCERTAIN)
+                self.call_from_thread(self.notify, str(exc), severity="warning")
+                return
+            self.call_from_thread(self._show_proxy, proxy.Answer("ok", there))
+            name = codex_views.proxy_name(Store(), there.current)
+            print(f"The proxy {'now' if switched else 'already'} uses {name}.")
+
+        if row or only:
+            self._start_action("Switch the proxy", switch)
+
+    def _show_proxy(self, answer: proxy.Answer) -> None:
+        """Repaint immediately, without waiting for the next usage check."""
+        if self.proxy_set_up:
+            view = dict(self.codex_view)
+            view["accounts"] = [row.copy() for row in view["accounts"]]
+            codex_views.mark_proxy(view, answer, internal=True)
+            self.codex_view = view
+            self._update_switch_targets()
 
     def _start_on_account(self, label: str, acc: AccountSnapshot, action: Callable) -> None:
         """Run ``action`` on the account the user chose, not on whichever one has

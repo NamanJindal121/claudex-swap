@@ -10,7 +10,7 @@
 
 ## Codex in combined views
 
-When there is a Codex account index, `list --json` and `status --json` retain all Claude fields and add a `codex` object. Use `cswap claude list --json` / `cswap claude status --json` (or `--provider claude`) for the original shape, or `cswap codex list --json` / `cswap codex status --json` for just the nested object.
+When there is a Codex account index or a configured proxy, `list --json` and `status --json` retain all Claude fields and add a `codex` object. Use `cswap claude list --json` / `cswap claude status --json` (or `--provider claude`) for the original shape, or `cswap codex list --json` / `cswap codex status --json` for just the nested object.
 
 `codex` has `schemaVersion: 1`, `activeAccountNumber` (string or null) and `accounts`. Status includes only the managed active row. Each row has `number`, `label`, `alias`, `email`, `workspace`, `active`, `disabled` and `usage`. When `usage.state` is `ok`, `usage.windows` contains `seconds`, `usedPercent` and `resetAt` (Unix seconds or null) for each known window. If ChatGPT reports extra limits, `usage.scoped` lists their windows in the same shape plus `name`; a limit with two windows has two entries. An account with only extra limits has an empty `usage.windows`. Other states explain why usage is unavailable, and `usage.note`, if present, says what to do about it. The fields below can be added to a row. A read error can add `codex.error` without affecting the Claude fields. `cswap codex switch --json` returns `schemaVersion`, `provider` and the selected `to` account metadata, not login material.
 
@@ -24,6 +24,8 @@ When there is a Codex account index, `list --json` and `status --json` retain al
 | `usableAt` | the account is at a limit (`list` rows only) | ISO-8601: when it can be used again, the reset of its last full window. Every entry of `windows` counts; `scoped` ones do not. Judged on the last reading if it is at most five minutes old. |
 
 `--usable-first` orders the rows as it does [for Claude](#optional-row-fields).
+
+With [a proxy set up](codex.md#the-account-a-proxy-uses), `list` also has `proxy`: its `state` is `ok`, `unreachable` or `refused` (the proxy didn't accept the key), and `selected` is the `number` of the account it uses, or null if that isn't known or isn't one of `accounts`. `selectedOnlyOnProxy` is true only if the proxy reports using an account that has no local match. Each row then has `onProxy` and `proxyActive`: whether the proxy has a login for this account, and whether it uses it. Both are null unless `state` is `ok`.
 
 `cswap codex switch --json` never prompts. With `--strategy` its result also has `switched`, `strategy` and `warnings` (the accounts skipped), and when nothing was switched the `reason`: `usage-unavailable`, `already-best`, `candidates-exhausted` or `no-valid-target`, with a `message`. `to` is then the account in use, or null without one. If a server is running, `daemonRestarted` indicates whether the explicit `--restart-daemon` option restarted it. `list` and `status` may include a `warning` when a daemon appears older than the disk login.
 

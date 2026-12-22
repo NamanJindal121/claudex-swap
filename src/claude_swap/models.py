@@ -261,6 +261,8 @@ class AccountSnapshot:
     # unreadable; see oauth.login_expires_at_epoch. Feeds the "re-login in
     # 5d 12h" note every account view shows while the login is due.
     login_expires_at: float | None = None
+    #: The account a Codex proxy uses (see ``codex.proxy``).
+    proxy_active: bool = False
 
     @property
     def display_tag(self) -> str:

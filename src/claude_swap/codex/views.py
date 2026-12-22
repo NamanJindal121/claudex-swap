@@ -31,7 +31,7 @@ from claude_swap.models import AccountSnapshot, org_tag_shown
 from claude_swap.settings import load_ui_settings
 from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 
-from . import daemon
+from . import daemon, proxy
 from .auth import Login, check_storage
 from .refresh import NO_MATCH, DeadLogin, Unsaved
 from .store import Account, Store
@@ -273,7 +273,36 @@ def account_info(account: Account) -> dict:
 
 
 def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False,
-             usable_first: bool = False) -> dict:
+             usable_first: bool = False, ask_proxy: bool = True) -> dict:
+    """The accounts and their usage, and which one the proxy uses if one is set up."""
+    answer = proxy.ask(Store().root, reuse=reuse_s > 0) if ask_proxy and not status else None
+    result = _snapshot(status, reuse_s, internal, usable_first)
+    if answer:
+        mark_proxy(result, answer(), internal)
+    return result
+
+
+def mark_proxy(result: dict, answer: proxy.Answer, internal: bool) -> None:
+    """Add the proxy's side to the accounts. Without an answer it is unknown: None."""
+    known, there = answer.state == "ok", answer.accounts
+    matched = set()
+    selected = None
+    for row in result["accounts"]:
+        account = there.find(row["email"], row["workspace"])
+        row["onProxy"] = account is not None if known else None
+        row["proxyActive"] = (account is not None and account.id == there.selected) if known else None
+        if row["proxyActive"]:
+            selected = row["number"]
+        matched |= {a.id for a in there.accounts if a.is_same(row["email"], row["workspace"])}
+    result["proxy"] = {"state": answer.state, "selected": selected,
+                       "selectedOnlyOnProxy": there.selected is not None and selected is None}
+    if internal:
+        result["proxyNote"] = answer.note
+        result["proxyOnly"] = [{"id": a.id, "email": a.label, "active": a.id == there.selected}
+                               for a in there.accounts if a.id not in matched]
+
+
+def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) -> dict:
     store = Store()
     result = {"schemaVersion": 1, "activeAccountNumber": None, "accounts": []}
     if not store.index.exists():
@@ -340,6 +369,51 @@ def _finish(result: dict, internal: bool, status: bool) -> dict:
             del row["uid"], row["running"]
             row |= _json_fields(row["usage"]["state"], row.pop("entry"))
     return result
+
+
+def _proxy_state(account: proxy.ProxyAccount) -> str:
+    """What the proxy says about one of its logins. Nothing for one that works."""
+    if account.status == "limited":
+        try:
+            countdown, clock = oauth.format_reset(account.retry_at)
+            return f"at its limit until {clock}, in {countdown}"
+        except (OSError, OverflowError, TypeError, ValueError):
+            return "at its limit"
+    return {"ok": "", "signed-out": "signed out on the proxy"}.get(account.status, account.status)
+
+
+def _own(store: Store, accounts: Iterable[proxy.ProxyAccount]) -> list[dict | None]:
+    """cswap's account for each of the proxy's, or None for one that only it has."""
+    with store.locked():
+        mine = [account_info(account) for account in store.accounts]
+    return [next((row for row in mine if a.is_same(row["email"], row["workspace"])), None) for a in accounts]
+
+
+def proxy_name(store: Store, account: proxy.ProxyAccount) -> str:
+    try:
+        own, = _own(store, [account])
+    except (ClaudeSwitchError, OSError):
+        # The proxy already switched. A local lock cannot undo that.
+        return account.label
+    return f"Codex Account-{own['number']} ({own['label']})" if own else account.label
+
+
+def proxy_text(store: Store, there: proxy.Accounts) -> str:
+    """The proxy's accounts, under the numbers and names they have in cswap."""
+    lines = [printer.bolded("Accounts on the proxy:")]
+    for account, own in zip(there.accounts, _own(store, there.accounts)):
+        name = account.label
+        if own and own["alias"]:
+            name = f"{printer.accent(own['alias'])} ({name})"
+        line = f"  {own['number'] if own else '-'}: {name}"
+        if account.id == there.selected:
+            line += f" {printer.bold_accent('(in use)')}"
+        notes = [_plan_label(account.plan) if account.plan else "", _proxy_state(account),
+                 "" if own else "only on the proxy"]
+        lines.append(line + "".join(printer.muted(f" · {note}") for note in notes if note))
+    if not there.accounts:
+        lines.append(printer.dimmed("  none"))
+    return "\n".join(lines)
 
 
 def _token_status(store: Store, row: dict) -> str | None:
@@ -423,7 +497,7 @@ def card(row: dict) -> AccountSnapshot:
         org_name=workspace[:8], org_uuid=workspace, is_active=row["active"],
         disabled=row["disabled"], kind="oauth" if workspace else "api_key",
         switchable=True, usage=_drawn(row),
-        subscription_plan=plan or None,
+        subscription_plan=plan or None, proxy_active=bool(row.get("proxyActive")),
     )
 
 
@@ -446,8 +520,10 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
         lines.append(printer.dimmed(view["error"]))
     if view.get("warning"):
         lines.append(printer.dimmed(view["warning"]))
+    if view.get("proxyNote"):
+        lines.append(printer.dimmed(view["proxyNote"]))
     cards = [card(row) for row in view["accounts"]]
-    if not cards:
+    if not cards and not view.get("proxyOnly"):
         if not view.get("error"):
             note = "No active managed Codex login." if status else "No managed Codex accounts."
             lines.append(printer.dimmed(note))
@@ -475,9 +551,15 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
                 disabled=acc.disabled, tag=tag, plan=acc.subscription_plan,
                 now=time.time(), layout=layout,
                 usable_in=_usable_in(availability(row), time.time()) if usable_first else None,
+                proxy=acc.proxy_active,
             ))
         for line in _usage_entry_lines(acc.usage, account_num=acc.number, layout=layout):
             lines.append(" " * indent + line)
         if token_status and (line := _token_status(Store(), row)):
             lines.append(f"{' ' * indent}{printer.dimmed('•')} {printer.muted(line)}")
+    for other in view.get("proxyOnly", ()):
+        lines += ["", account_heading(
+            "-", other["email"], alias="", active=False, disabled=False, tag=None, plan=None,
+            now=time.time(), layout=layout, proxy=other["active"],
+        ) + printer.dimmed("  · only on the proxy")]
     return "\n".join(lines)

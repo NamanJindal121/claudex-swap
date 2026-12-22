@@ -7,14 +7,15 @@ import getpass
 import json
 import subprocess
 import sys
+import warnings
 
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted
 
-from . import CodexError, daemon
+from . import CodexError, daemon, proxy
 from .choose import STRATEGIES, choose
 from .store import Store, needs_sign_in
-from .views import ACCOUNT_KEYS, REUSE_S, account_info, bar_blocks, snapshot, text
+from .views import ACCOUNT_KEYS, REUSE_S, account_info, bar_blocks, proxy_name, proxy_text, snapshot, text
 
 
 def select_provider(argv: list[str]) -> tuple[str | None, list[str]]:
@@ -95,6 +96,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     for name, help_text in (("disable", "skip in rotation"), ("enable", "include in rotation")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("account")
+    remote = commands.add_parser("proxy", help="show or switch the account a CLIProxyAPI proxy uses")
+    remote.add_argument("account", nargs="?", help="switch the proxy to this slot, email or alias")
+    remote.add_argument("--setup", metavar="ADDRESS",
+                        help="save the proxy's address and key; reads the key from stdin or a hidden prompt")
+    remote.add_argument("--off", action="store_true", help="forget the proxy's address and key")
     run = commands.add_parser("run", help="run an inactive login in an isolated Codex home")
     run.add_argument("account")
     run.add_argument("args", nargs=argparse.REMAINDER)
@@ -104,7 +110,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
 def _pick(strategy: str, as_json: bool) -> tuple[dict | None, dict]:
     """The account ``strategy`` picks and what to add to the JSON result. With
     no account to switch to, says why."""
-    view = snapshot(internal=True)
+    view = snapshot(internal=True, ask_proxy=False)
     if view.get("error"):
         raise CodexError(view["error"])
     choice = choose(view["accounts"], strategy)
@@ -121,6 +127,51 @@ def _pick(strategy: str, as_json: bool) -> tuple[dict | None, dict]:
         print(json.dumps({"schemaVersion": 1, "provider": "codex", "to": to, **result,
                           "reason": choice.reason, "message": choice.message}, indent=2))
     return choice.target, result
+
+
+def _find_on_proxy(store: Store, there: proxy.Accounts, name: str) -> proxy.ProxyAccount:
+    """The proxy's login for the account a person named. An email can also name
+    an account that only the proxy has."""
+    with store.locked():
+        local = any(a.email.casefold() == name.casefold() for a in store.accounts)
+        if not local and "@" in name:
+            named = [a for a in there.accounts if a.email.casefold() == name.casefold()]
+            if len(named) == 1:
+                return named[0]
+            if named:
+                raise CodexError("Multiple proxy accounts match. Choose one on the switch page.")
+        account = store.resolve(name)
+    return proxy.login_for(there, account_info(account))
+
+
+def _proxy(store: Store, args: argparse.Namespace) -> None:
+    if args.off:
+        print("The proxy is forgotten." if proxy.forget(store.root) else "No proxy was set up.")
+        return
+    if args.setup is not None:
+        # Never fall back to an echoed prompt if the terminal can't hide input.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                key = getpass.getpass("Proxy key: ") if sys.stdin.isatty() else sys.stdin.read()
+            except getpass.GetPassWarning:
+                raise CodexError("Cannot hide the key on this terminal. Supply it on stdin.") from None
+        found = proxy.Proxy.at(args.setup.strip(), key.strip())
+        there = found.accounts()
+        with store.locked():
+            proxy.save(store.root, found)
+        print(f"{accent('Saved')} the proxy and its key.\n")
+    else:
+        found = proxy.load(store.root)
+        if not found:
+            raise CodexError(proxy.NOT_SET_UP)
+        if args.account:
+            there, switched = found.use(lambda there: _find_on_proxy(store, there, args.account))
+            label = "The proxy now uses" if switched else "The proxy already uses"
+            print(f"{accent(label)} {proxy_name(store, there.current)}")
+            return
+        there = found.accounts()
+    print(proxy_text(store, there))
 
 
 @codex_accent()
@@ -145,6 +196,11 @@ def main(argv: list[str], prog: str) -> None:
             return
         if getattr(args, "account", None) == "":
             parser.error("account must not be empty")
+        if verb == "proxy":
+            if (args.setup is not None) + args.off + bool(args.account) > 1:
+                parser.error("choose an account, --setup or --off")
+            _proxy(store, args)
+            return
         if verb == "run":
             sys.exit(store.run(args.account, args.args))
         if verb == "add":
