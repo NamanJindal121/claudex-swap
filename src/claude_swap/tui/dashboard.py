@@ -29,6 +29,7 @@ from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
 from claude_swap.codex import views as codex_views
+from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.tui.widgets import (
     AccountItem,
@@ -53,6 +54,16 @@ def _show_heading(event: ListView.Highlighted) -> None:
     index = event.list_view.index
     if index and isinstance(event.list_view.children[index - 1], ServiceHeading):
         event.list_view.children[index - 1].scroll_visible(animate=False)
+
+
+def _in_use(others_usable: list[bool]) -> str:
+    """Why the account in use can't be removed. ``others_usable``: for each other
+    account, whether a switch to it would work. A disabled one counts."""
+    if not others_usable:
+        return "in use, and the only account"
+    if not any(others_usable):
+        return "in use, and no other account is signed in"
+    return "in use, switch to another first"
 
 
 class DashboardScreen(Screen):
@@ -113,9 +124,22 @@ class DashboardScreen(Screen):
             if row is None:
                 return "no longer listed"
             if row["active"]:
-                return "in use, switch to another first"
+                return _in_use([other["usage"]["state"] != "sign in again"
+                                for other in rows if other is not row])
             if row["running"]:
                 return "open in `cswap codex run`, close it first"
+        elif action_id.startswith("remove:"):
+            accounts = self.app.snapshot.accounts if self.app.snapshot else ()
+            acc = next((a for a in accounts if f"remove:{a.number}" == action_id), None)
+            if acc is None:
+                return "no longer listed"
+            if acc.is_active:
+                return _in_use([
+                    other.switchable and other.usage.sentinel != USAGE_RELOGIN_REQUIRED
+                    for other in accounts if other is not acc
+                ])
+            if self.app.switcher.live_session_pids_for(acc.number, acc.email):
+                return "open in `cswap run`, close it first"
         return None
 
     # -- menu plumbing --------------------------------------------------------

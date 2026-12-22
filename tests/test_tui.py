@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
-from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
@@ -124,6 +124,7 @@ class FakeSwitcher:
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
         self.desktop_notes: dict[str, str] = {}
+        self.session_pids: dict[str, list[int]] = {}
 
     # -- surface the TUI consumes ------------------------------------------
 
@@ -143,6 +144,9 @@ class FakeSwitcher:
 
     def current_account_number(self) -> str | None:
         return self.active
+
+    def live_session_pids_for(self, account_num: str, email: str) -> list[int]:
+        return self.session_pids.get(account_num, [])
 
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False
@@ -1430,7 +1434,7 @@ class TestDashboard:
             menu = app.screen.query_one("#menu", ListView)
             rows = [(str(i.query_one(Static).render()), i.disabled) for i in menu.children]
             assert rows == [
-                ("Claude Code", True), ("1  user1@example.com", False),
+                ("Claude Code", True), ("1  user1@example.com  in use, and the only account", True),
                 ("Codex", True), ("1  work (API key)", False),
                 ("2  home (API key)  in use, switch to another first", True), ("← back", False),
             ]
@@ -1505,6 +1509,45 @@ class TestDashboard:
             await settle(pilot)
             assert any(says in str(item.render()) for item in app.screen.query(Static))
 
+    @pytest.mark.parametrize("others, reason", [
+        ([], "in use, and the only account"),
+        ([make_account(2)], "in use, switch to another first"),
+        ([make_account(2, disabled=True)], "in use, switch to another first"),
+        ([make_account(2, switchable=False),
+          make_account(3, entry=UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED))],
+         "in use, and no other account is signed in"),
+    ])
+    async def test_remove_menu_says_why_the_account_in_use_stays(self, tmp_path, others, reason):
+        fake = FakeSwitcher([make_account(1, active=True), *others], tmp_path)
+        fake.session_pids["2"] = [os.getpid()]
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+            rows = list(app.screen.query("#menu MenuItem"))
+            assert rows[0].disabled and reason in str(rows[0].query_one("Static").render())
+            if others:
+                assert rows[1].disabled
+                assert "open in `cswap run`, close it first" in str(rows[1].query_one("Static").render())
+
+    async def test_codex_remove_menu_says_why_the_account_in_use_stays(self, tmp_path):
+        store, work, home = codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "remove-menu")
+
+            def reason():
+                return app.screen._blocked(f"remove:codex:{home.uid}")
+
+            assert reason() == "in use, switch to another first"
+            app.codex_row(work.uid)["disabled"] = True
+            assert reason() == "in use, switch to another first"
+            app.codex_row(work.uid)["usage"] = {"state": "sign in again"}
+            assert reason() == "in use, and no other account is signed in"
+            app.codex_view["accounts"].remove(app.codex_row(work.uid))
+            assert reason() == "in use, and the only account"
+
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -1513,7 +1556,7 @@ class TestDashboard:
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
             await menu_select(pilot, "remove-menu")
-            await menu_select(pilot, "remove:1")
+            await menu_select(pilot, "remove:2")
             await pilot.press("n")
             await settle(pilot)
             assert not any(call[0] == "remove" for call in fake.calls)
