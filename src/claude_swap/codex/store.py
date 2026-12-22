@@ -387,7 +387,10 @@ class Store:
             return account
 
     def renew(self, seen: Login) -> Login | None:
-        """Renew a login its owner isn't renewing. None means try again later.
+        """Renew a saved login. None means it was left alone or try again later.
+
+        Never the login in use: Codex holds it in memory and takes no lock while
+        it renews, so a renewal here could spend the token Codex is sending.
 
         The refresh token is spent by the request, so its write locks stay held
         until the successor is saved. The index lock doesn't: other accounts
@@ -397,21 +400,20 @@ class Store:
             with self.locked():
                 check_storage(self.home)
                 live = Login.read(self.home)
-                active = live is not None and live.uid == seen.uid
+                if live and live.uid == seen.uid:
+                    return None
                 profile = self.profile(seen.uid)
                 _private_dir(profile)
-                if not active:
-                    self._idle(profile)
-                home = self.home if active else profile
+                self._idle(profile)
+                # A switch needs this lock too, so the login stays a saved one.
                 # Someone else is on it: don't make the index wait for them.
-                held.enter_context(_auth_locks(home, timeout=0))
-            login = Login.read(home)
+                held.enter_context(_auth_locks(profile, timeout=0))
+            login = Login.read(profile)
             if not login or login.uid != seen.uid:
                 return None
             if login.raw != seen.raw and not login.expired:
                 return login  # renewed meanwhile
-            # A working Codex renews the live login shortly before it expires.
-            if (active and not login.expired) or not refresh.can_renew(login.raw):
+            if not refresh.can_renew(login.raw):
                 return None
             attempt = profile / "renewal.json"
 
@@ -438,7 +440,7 @@ class Store:
             renewed = Login.parse(raw)
             if renewed.uid != login.uid:
                 raise CodexError("Codex renewed a different login. Sign in again.")
-            atomic_write_bytes(home / "auth.json", raw, follow_symlinks=False)
+            atomic_write_bytes(profile / "auth.json", raw, follow_symlinks=False)
             # If the new login is refused too, renewing it on every check won't help.
             note(raw, retryAt=time.time() + 3600)
             return renewed

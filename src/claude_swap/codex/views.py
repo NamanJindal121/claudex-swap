@@ -91,6 +91,13 @@ def _usage(login: Login) -> dict:
     return fetch_usage(renewed) if renewed else reading
 
 
+def _noted(reading: dict, active: bool) -> dict:
+    """cswap never renews the login in use, so say who does."""
+    if active and reading["state"] == "login expired":
+        return {**reading, "note": "run codex to renew it"}
+    return reading
+
+
 def account_info(account: Account) -> dict:
     return {"number": str(account.number), "email": account.email or None,
             "alias": account.alias or None, "workspace": account.workspace or None,
@@ -149,8 +156,8 @@ def snapshot(*, status: bool = False, cache: dict | None = None, full: bool = Fa
     if pending:
         with ThreadPoolExecutor(max_workers=4) as workers:
             readings = workers.map(_usage, (login for _, login in pending))
-            for (row, login), usage in zip(pending, readings):
-                row["usage"] = usage
+            for (row, login), reading in zip(pending, readings):
+                row["usage"] = usage = _noted(reading, row["active"])
                 fetched_at = time.time()
                 if internal:
                     row["fetchedAt"] = fetched_at
@@ -177,7 +184,7 @@ def _entry(reading: dict, fetched_at: float) -> UsageEntry:
     if reading["state"] == "API key":
         return UsageEntry(sentinel=USAGE_API_KEY)
     if reading["state"] != "ok":
-        state = reading["state"]
+        state = ", ".join(reading[key] for key in ("state", "note") if key in reading)
         return UsageEntry(last_error=None if state == "unavailable" else state)
     measurement = {}
     for window in reading["windows"]:

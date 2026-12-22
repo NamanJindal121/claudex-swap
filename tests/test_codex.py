@@ -305,20 +305,38 @@ def states():
     return [row["usage"]["state"] for row in views.snapshot()["accounts"]]
 
 
-def test_expired_logins_are_renewed_once_and_saved(store, pair, server):
-    live, idle = store.home / "auth.json", store.profile(pair[1].uid) / "auth.json"
-    live.write_bytes(chat("one", refresh="live", expires=0))
+def test_expired_saved_login_is_renewed_once_and_saved(store, pair, server):
+    idle = store.profile(pair[1].uid) / "auth.json"
     idle.write_bytes(chat("two", refresh="idle", expires=0))
     assert states() == ["ok", "ok"]
     assert states() == ["ok", "ok"]
-    assert sorted(server.grants) == ["idle", "live"]
-    for path, token in ((live, "live-next"), (idle, "idle-next")):
-        doc = json.loads(path.read_bytes())
-        assert doc["tokens"]["refresh_token"] == token
-        assert doc["future_field"] == [1, 2] and doc["last_refresh"] > "2026-11-05T00:00:00Z"
-        if os.name != "nt":
-            assert path.stat().st_mode & 0o777 == 0o600
+    assert server.grants == ["idle"]
+    doc = json.loads(idle.read_bytes())
+    assert doc["tokens"]["refresh_token"] == "idle-next"
+    assert doc["future_field"] == [1, 2] and doc["last_refresh"] > "2026-11-05T00:00:00Z"
+    if os.name != "nt":
+        assert idle.stat().st_mode & 0o777 == 0o600
     assert store.switch("office").uid == pair[1].uid
+
+
+def test_login_in_use_is_left_to_codex(store, pair, server):
+    live = store.home / "auth.json"
+    live.write_bytes(expired := chat("one", expires=0))
+    assert states() == ["login expired", "ok"]
+    for status in (False, True):
+        row = views.snapshot(status=status)["accounts"][0]
+        assert row["usage"] == {"state": "login expired", "note": "run codex to renew it"}
+        shown = views.text(views.snapshot(status=status, internal=True), status=status)
+        assert "login expired, run codex to renew it" in shown
+    assert live.read_bytes() == expired
+
+    # A switch between the check and the renewal puts a saved login in use.
+    idle = store.profile(pair[1].uid) / "auth.json"
+    idle.write_bytes(chat("two", expires=0))
+    seen = Login.read(idle.parent)
+    store.switch("office")
+    assert Store().renew(seen) is None
+    assert not server.grants
 
 
 def test_renewal_blocks_a_switch_but_not_other_accounts(store, pair, server):
