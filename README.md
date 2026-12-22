@@ -55,7 +55,7 @@ cswap list
 - **Manage accounts:** `cswap claude login` and `cswap codex login` add separate logins. Use aliases to distinguish them.
 - **Switch explicitly:** `cswap claude switch work` or `cswap codex switch work`. Unqualified account changes still target Claude.
 - **Parallel sessions:** `cswap claude run work` or `cswap codex run work` launches one account in its own profile.
-- **Automatic switching:** [`cswap auto`](#automatic-switching) covers Claude accounts. Codex accounts can [join in](docs/codex.md#auto-switching), once you turn that on.
+- **Automatic switching:** [`cswap auto`](#automatic-switching) covers Claude accounts. Codex accounts can [join in](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#auto-switching), once you turn that on.
 
 ### Updating
 
@@ -243,7 +243,7 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. The auto-switcher in it is for Claude accounts only so far. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. Its auto-switch page is for Claude accounts only so far. When `cswap auto` is waiting to switch Codex, the dashboard says why and lets you switch now. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
 <img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
