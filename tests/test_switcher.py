@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import socket
+import shutil
 import sys
 import time
 import urllib.error
@@ -227,12 +228,29 @@ class TestDesktopFolders:
         assert "2" in self.s._get_sequence_data()["accounts"]
 
     def test_removal_confirmed_elsewhere_deletes_the_folder(self):
-        """The TUI and the menu bar confirm with ``desktop_removal_note`` and
+        """The TUI and the menu bar confirm with ``removal_note`` and
         pass ``assume_yes``."""
-        assert "3 MB" in self.s.desktop_removal_note("2")
-        assert self.s.desktop_removal_note("1") is None
+        assert "3 MB" in self.s.removal_note("2")
+        assert self.s.removal_note("1") is None
         self.s.remove_account("2", assume_yes=True)
         assert not self.folder.exists()
+
+    def test_remove_says_when_conversations_go_with_the_account(self, tmp_path, capsys):
+        history = self.s._session_dir("1", "account1@example.com") / "projects"
+        shared = tmp_path / "shared"
+        for folder in (shared, history):
+            (folder / "app").mkdir(parents=True)
+        assert self.s.removal_note("1") is None  # none yet
+        for folder in (shared, history):
+            (folder / "app" / "chat.jsonl").write_text("{}")
+        with patch("builtins.input", return_value="n"):
+            self.s.remove_account("1")
+        assert "Conversations saved only in its `cswap run` profile" in capsys.readouterr().out
+        assert len(self.s.removal_note("2").splitlines()) == 1  # its Desktop folder
+        if sys.platform != "win32":  # symlinks need a privilege there
+            shutil.rmtree(history)
+            history.symlink_to(shared)
+            assert self.s.removal_note("1") is None
 
     @pytest.mark.parametrize("state", ["open", "unknown"])
     def test_remove_refuses_unless_the_window_is_known_closed(self, state):
