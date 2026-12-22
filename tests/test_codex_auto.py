@@ -283,9 +283,9 @@ class FakeServer:
             return {"data": list(self.threads), "nextCursor": None}
         status, commands = self.threads[threadId]
         if method == "thread/read":
-            return {"thread": {"cwd": "/srv/work", "status": status}}
+            return {"thread": {"cwd": "/work", "status": status}}
         assert method == "thread/backgroundTerminals/list"
-        return {"data": [{"command": c, "cwd": "/srv/work"} for c in commands], "nextCursor": None}
+        return {"data": [{"command": c, "cwd": "/work"} for c in commands], "nextCursor": None}
 
 
 def test_activity_names_what_a_restart_would_interrupt():
@@ -295,9 +295,9 @@ def test_activity_names_what_a_restart_would_interrupt():
         "c": ({"type": "active", "activeFlags": ["waitingOnApproval"]}, []),
         "d": ({"type": "systemError"}, ["TOKEN=secret npm  run\x1b[2J dev " + "x" * 80]),
     }))
-    assert look.replies == ("a reply is still running in /srv/work",
-                            "Codex is waiting for your approval in /srv/work")
-    assert look.failed == ("/srv/work",)
+    assert look.replies == ("a reply is still running in /work",
+                            "Codex is waiting for your approval in /work")
+    assert look.failed == ("/work",)
     [command] = look.commands
     assert command.startswith("`npm run [2J dev xxx") and "…` is still running" in command
 
