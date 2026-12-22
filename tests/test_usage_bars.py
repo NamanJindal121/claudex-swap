@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import pytest
+
 from claude_swap import usage_bars
 from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT
 from claude_swap.usage_bars import (
@@ -46,6 +48,29 @@ def test_bar_clamps_over_one_hundred():
 def test_tick_marks_the_threshold_cell():
     plain = bar_cells(10.0, 20, threshold=90.0).plain
     assert plain.index(BAR_TICK) == 18
+
+
+@pytest.mark.parametrize("pct, expected, glyph, at", [
+    (30.0, 60.0, "┼", 12),  # below pace: on the empty track
+    (62.0, 35.0, "┿", 7),  # above it: on the fill
+    (52.5, 52.5, "┽", 10),  # on the half filled cell
+    (50.0, 50.0, "┼", 10),  # exactly on pace: right after the fill
+    (0.0, 0.0, "┼", 0), (100.0, 100.0, "┿", 19),
+])
+def test_pace_mark_keeps_the_line_of_the_bar(pct, expected, glyph, at):
+    without, marked = bar_cells(pct, 20), bar_cells(pct, 20, expected=expected)
+    assert marked.plain == without.plain[:at] + glyph + without.plain[at + 1:]
+    assert next(str(s.style) for s in marked.spans if s.start == at) == Palette.DARK.muted
+
+
+def test_switch_tick_wins_over_the_pace_mark():
+    ticked = bar_cells(95.0, 20, threshold=90.0)
+    assert bar_cells(95.0, 20, threshold=90.0, expected=91.0) == ticked
+    assert bar_cells(95.0, 20, threshold=90.0, expected=50.0).plain.count("┿") == 1
+
+
+def test_no_pace_mark_without_a_figure():
+    assert bar_cells(None, 8, expected=50.0).plain == BAR_EMPTY * 8
 
 
 def test_stale_fill_is_dimmed():

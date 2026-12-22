@@ -32,6 +32,7 @@ class UsageRow:
     ``resets_in_s`` the seconds until that reset when ``resets_at`` is
     readable. ``marker`` is the trailing ``"  (ahead of pace)"`` or
     ``"  (!)"``, and ``amounts`` the spend row's ``"$used / $limit"``.
+    ``expected`` is where the bar layout puts its pace mark.
     """
 
     label: str
@@ -41,6 +42,7 @@ class UsageRow:
     resets_in_s: float | None = None
     marker: str = ""
     amounts: str | None = None
+    expected: float | None = None
 
 
 def _pace_marker(window: dict, fetched_at: float | None) -> str:
@@ -58,7 +60,8 @@ def _resets_in_s(window: dict, now: float) -> float | None:
 
 
 def _window_row(
-    label: str, window: dict, pct: float | None, marker: str, now: float
+    label: str, window: dict, pct: float | None, marker: str, now: float,
+    expected: float | None,
 ) -> UsageRow:
     return UsageRow(
         label=label,
@@ -67,6 +70,7 @@ def _window_row(
         reset=oauth.fresh_reset_strings(window),
         resets_in_s=_resets_in_s(window, now),
         marker=marker,
+        expected=expected,
     )
 
 
@@ -85,10 +89,26 @@ def quota_windows(usage: dict):
         yield window["name"], window
 
 
+def expected_marks(usage: dict, fetched_at: float | None) -> dict[str, float | None]:
+    """``pace.expected_pct`` by row label, for the windows it applies to."""
+    marks = {
+        label: pace.expected_pct(window, fetched_at=fetched_at, period_s=period_s)
+        for key, label, period_s in (
+            ("five_hour", "5h", pace.FIVE_HOUR_PERIOD_S),
+            ("seven_day", "7d", pace.WEEKLY_PERIOD_S),
+        )
+        if (window := usage.get(key))
+    }
+    for window in usage.get("scoped") or ():
+        marks[window["name"]] = pace.expected_pct(window, fetched_at=fetched_at)
+    return marks
+
+
 def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[UsageRow]:
     """The rows of one measurement, in display order (module docstring)."""
     now = time.time()
     rows: list[UsageRow] = []
+    marks = expected_marks(usage, fetched_at)
     spend = usage.get("spend")
     if spend:
         rows.append(
@@ -110,7 +130,8 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
         pct = w.get("pct")
         rows.append(
             _window_row(
-                label, w, pct if isinstance(pct, (int, float)) else None, marker, now
+                label, w, pct if isinstance(pct, (int, float)) else None, marker, now,
+                marks.get(label),
             )
         )
     for w in usage.get("scoped") or []:
@@ -120,7 +141,7 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model, the usual reason to switch, stands out.
         marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
-        rows.append(_window_row(w["name"], w, w["pct"], marker, now))
+        rows.append(_window_row(w["name"], w, w["pct"], marker, now, marks[w["name"]]))
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
         # A refused header probe (setup-tokens): at its limit until it ends.
