@@ -121,9 +121,7 @@ class DashboardScreen(Screen):
     def _fit_entries(self) -> None:
         menu = self.query_one("#menu", ListView)
         for item in menu.query(MenuItem):
-            claude_only = item.action_id == "auto" and self.app.codex_listed
-            item.show("Claude auto-switch view" if claude_only else item.label,
-                      self._blocked(item.action_id))
+            item.show(item.label, self._blocked(item.action_id))
         if menu.highlighted_child is None or menu.highlighted_child.disabled:
             menu.action_cursor_down()
 
@@ -371,8 +369,10 @@ class AccountListScreen(Screen):
         view = self.app.codex_view or {}
         rows = view.get("accounts", [])
         note = self.query_one("#codex-note", Static)
+        notice = view.get("notice") or {}
         only = view.get("proxyOnly", [])
-        message = view.get("error") or view.get("warning") or view.get("proxyNote")
+        message = (view.get("error") or view.get("warning") or notice.get("text")
+                   or view.get("proxyNote"))
         note.display = bool(message)
         if message:
             note.update(f"Codex: {message}")

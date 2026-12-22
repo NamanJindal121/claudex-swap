@@ -102,17 +102,17 @@ MenuItem:disabled Static { color: $secondary; }
     padding: 1 2;
 }
 
-#auto-title-row {
+#auto-title-row, #codex-title-row {
     height: 1;
     margin-bottom: 1;
 }
 
-#mode-badge {
+#mode-badge, #codex-badge {
     width: auto;
     text-style: bold;
 }
 
-#mode-badge.dry {
+#mode-badge.dry, #codex-badge.dry {
     background: $panel;
     color: $warning;
 }
@@ -122,13 +122,25 @@ MenuItem:disabled Static { color: $secondary; }
     color: $background;
 }
 
-#auto-summary {
+#auto-summary, #codex-summary {
     width: 1fr;
     color: $secondary;
     padding-left: 2;
 }
 
-#candidates {
+.with-codex #auto-title-row, #codex-title-row { margin-bottom: 0; }
+
+#codex-auto {
+    height: auto;
+    margin-top: 1;
+}
+
+#codex-badge.live {
+    background: $info;
+    color: $background;
+}
+
+#candidates, #codex-candidates {
     height: auto;
 }
 
@@ -136,6 +148,7 @@ MenuItem:disabled Static { color: $secondary; }
     background: $background;
     border-top: solid $panel;
     padding: 0 1;
+    min-height: 5;
     scrollbar-size-vertical: 1;
 }
 

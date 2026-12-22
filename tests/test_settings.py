@@ -19,6 +19,7 @@ from claude_swap.settings import (
     atomic_write_json,
     AutoSwitchSettings,
     ClaudeSettings,
+    CodexSettings,
     RunSettings,
     UiSettings,
     UnrecognizedKey,
@@ -336,6 +337,9 @@ class TestSettingSpecs:
         assert by_section["claude"] == {
             f.name for f in ClaudeSettings.__dataclass_fields__.values()
         }
+        assert by_section["codex"] == {
+            f.name for f in CodexSettings.__dataclass_fields__.values()
+        }
         assert by_section["ui"] == {
             f.name for f in UiSettings.__dataclass_fields__.values()
         }
@@ -353,6 +357,7 @@ class TestSettingSpecs:
         sources = {
             "autoswitch": AutoSwitchSettings(),
             "claude": ClaudeSettings(),
+            "codex": CodexSettings(),
             "ui": UiSettings(),
             "run": RunSettings(),
             "updates": UpdateSettings(),

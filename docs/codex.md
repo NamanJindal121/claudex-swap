@@ -37,6 +37,7 @@ Slots and aliases are local to each provider. Use a number, alias, or exact emai
 | `cswap codex switch --strategy next-available` | Rotate, skipping accounts at a limit. |
 | `cswap switch --provider codex 2` | Same as `cswap codex switch 2`. An explicit target can be disabled. |
 | `cswap codex disable 2` / `enable 2` | Skip or include that slot during manual rotation. |
+| `cswap codex threshold 2 85` / `priority 2 100` | Set one account's [auto-switch](#auto-switching) line or tier. `--unset` clears it. Without an account, lists them. |
 | `cswap codex alias 2 work` | Name or rename a login. Use `alias 2 --unset` to clear it. |
 | `cswap codex login 2` | Sign in again to the same inactive account and workspace. |
 | `cswap codex run work -- exec "Summarize the tests"` | Run an inactive login without changing the live login. |
@@ -46,11 +47,36 @@ Both strategies count an account's main limits, not extra ones that cover a sing
 
 `list`, `status`, `alias`, the dashboard and `watch` show Claude first and Codex second once Codex is configured. Use `cswap claude list` or `cswap codex list` for one service. Both prefixes work with `status`, `alias`, `add`, `login`, `switch`, `remove`, `enable`, `disable` and `run`. Scripts can still use `--provider claude` or `--provider codex` with `list`, `status`, `alias`, `switch`, `remove`, `enable` and `disable`.
 
-Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard or `watch` press `s`, choose a Codex row and press Enter. `s` is offered only when there is another account to switch to. The dashboard's add, disable / enable and remove menus list both services. There, Codex accounts are added by signing in, through a browser or with a device code, or from the current login; use `cswap codex login` for an API key or a new sign-in to a saved account. The account in use can't be removed, and neither can one open in `cswap codex run`. Claude's auto-switch, menu bar, import/export, purge and directory mappings remain Claude-only.
+Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard or `watch` press `s`, choose a Codex row and press Enter. `s` is offered only when there is another account to switch to. The dashboard's add, disable / enable and remove menus list both services. There, Codex accounts are added by signing in, through a browser or with a device code, or from the current login; use `cswap codex login` for an API key or a new sign-in to a saved account. The account in use can't be removed, and neither can one open in `cswap codex run`. The menu bar, import/export, purge and directory mappings remain Claude-only.
+
+## Auto-switching
+
+Off by default. When the login in use reaches a switch line, cswap can move to another account, once Codex is idle. It changes this computer's account only, never [a proxy's](#the-account-a-proxy-uses).
+
+```bash
+cswap config set codex.autoSwitch true   # cswap auto then covers Codex accounts too
+cswap codex auto                         # or run it for Codex only, whatever that setting says
+cswap codex auto --dry-run               # report, but never switch
+```
+
+`cswap codex auto` also takes `--once` and `--json`, with the exit codes of `cswap auto`. In `cswap auto --once`, the exit code is always Claude's.
+
+The dashboard's auto-switch page (`g`) covers both services. It starts in dry-run every time. `l` turns Claude's switching on and `o` turns Codex's on, each after a confirmation, and both stop when you leave the page.
+
+- **When it switches, and where to.** By [Claude's rules](auto-switch.md), with the same `autoswitch` settings: strategy, both thresholds, cooldown, margin and interval. `--strategy`, `--threshold`, `--weekly-threshold`, `--cooldown` and `--interval` change them for one run. `consume-first` and `priority-consume-first` switch more often than the others, and each switch restarts Codex's server. Accounts that are disabled, need a new sign-in, use an API key or are open in `cswap codex run` are never picked. `autoswitch.model` and `includeApiKeyAccounts` don't apply to Codex.
+- **Per account.** `cswap codex threshold 2 85` gives one account its own switch line, and `cswap codex priority 2 100` ranks it for `priority-consume-first`. They work like [Claude's](auto-switch.md#per-account-threshold), survive a new sign-in and go away with the account. cswap 0.3.0 and older can't read the Codex account list while either is set. Clear them with `--unset` before you go back to such a version.
+- **If the usage of the login in use can't be read, it stays** and says why. Claude's engine moves on after a few failed checks. Here a switch can interrupt sessions, and a failed check doesn't mean that the quota is used up.
+- **It waits for Codex.** Open sessions get the new login only when Codex's server restarts, which takes about 10 seconds and keeps conversations and drafts. A restart can cut off a reply and stops background commands. So cswap waits while a session is writing a reply or a command it started still runs in the background, and says which: ``Waiting to switch to work: `npm run dev` is still running in ~/app``. If no server is running, it just switches.
+- **To switch at once** instead of waiting, press `n` in the dashboard, which shows the same message under the Codex heading, or run `cswap codex switch work --restart-daemon`. Both restart the server whatever is running.
+- **If it can't tell, it doesn't switch.** The questions it asks Codex's server are internal to Codex (checked with 0.179.0) and can change.
+- **A reply that fails on the limit doesn't resume by itself.** The switch follows, and then you send your message again.
+- **Not covered:** sessions started with `codex --no-daemon` or in an IDE run a server of their own, which cswap doesn't check. A switch doesn't interrupt them, but they keep the old account until you restart them. Sessions of `cswap codex run` always keep theirs.
+
+Run it in your normal terminal: the restarted server, and the commands Codex runs, get their environment from there.
 
 ## Usage
 
-For registered ChatGPT logins, cswap reads the primary and secondary limits directly from the ChatGPT usage endpoint. The list, status, dashboard, watch and switch views use the same bars and reset countdowns as Claude. The filled part shows percent used, the track shows what remains, and the labels use the actual window lengths. If ChatGPT reports extra limits for an account, their windows are rows below those, labelled with the limit's name and the window length, like Claude's per-model limits. Codex has no automatic switch threshold, so its bars omit that tick. Narrow terminals and piped output use text rows instead. The dashboard reuses readings for up to a minute; press `f` to refresh. This is a best-effort internal interface, not a billing API. A missing window, offline service, expired token or API-key login does not mean zero usage. No usage request is made for API keys.
+For registered ChatGPT logins, cswap reads the primary and secondary limits directly from the ChatGPT usage endpoint. The list, status, dashboard, watch and switch views use the same bars and reset countdowns as Claude. The filled part shows percent used, the track shows what remains, and the labels use the actual window lengths. If ChatGPT reports extra limits for an account, their windows are rows below those, labelled with the limit's name and the window length, like Claude's per-model limits. A mark shows the auto-switch threshold, as for Claude. Narrow terminals and piped output use text rows instead. The dashboard reuses readings for up to a minute; press `f` to refresh. This is a best-effort internal interface, not a billing API. A missing window, offline service, expired token or API-key login does not mean zero usage. No usage request is made for API keys.
 
 When a check fails, the last numbers stay, as they do for Claude accounts. Once they are three minutes old they are headed by their age and the failure, for example `last read 6m ago (http-429)`. cswap then waits before it asks again, even if you press `f`: 30 seconds after the first failure, doubling up to 10 minutes, or longer if the server says so. Numbers belong to the account, not to its slot, so a reused slot starts empty.
 

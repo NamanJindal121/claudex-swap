@@ -163,9 +163,18 @@ class ClaudeSettings:
     disable_account_dialog: bool = False
 
 
+@dataclass(frozen=True)
+class CodexSettings:
+    """Codex preferences (``codex`` section). ``auto_switch``: whether `cswap auto`
+    also switches Codex accounts. `cswap codex auto` does so either way."""
+
+    auto_switch: bool = False
+
+
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
     "claude": ClaudeSettings,
+    "codex": CodexSettings,
     "ui": UiSettings,
     "run": RunSettings,
     "updates": UpdateSettings,
@@ -245,6 +254,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",
             help="Open Claude Code sessions continue after a switch without asking (sets a variable in Claude Code's settings.json)",
+        ),
+        SettingSpec(
+            "codex", "autoSwitch", "auto_switch", "bool",
+            help="cswap auto also switches Codex accounts, once Codex is idle",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -702,6 +715,16 @@ def explicit_share_history(backup_root: Path) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def load_codex_settings(backup_root: Path) -> CodexSettings:
+    """Load the codex section; missing/corrupt file or non-boolean → default."""
+    section = _read_raw(settings_path(backup_root)).get("codex")
+    value = section.get("autoSwitch", False) if isinstance(section, dict) else False
+    if not isinstance(value, bool):
+        _logger.warning("settings.json: codex.autoSwitch %r is not true or false; using False", value)
+        return CodexSettings()
+    return CodexSettings(auto_switch=value)
+
+
 def load_update_settings(backup_root: Path) -> UpdateSettings:
     """Load the updates section; missing/corrupt file or non-boolean → default."""
     raw = _read_raw(settings_path(backup_root))
@@ -913,6 +936,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     loaded = {
         "autoswitch": load_settings(backup_root),
         "claude": load_claude_settings(backup_root),
+        "codex": load_codex_settings(backup_root),
         "ui": load_ui_settings(backup_root),
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),

@@ -5,12 +5,16 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import signal
 import subprocess
 import sys
+import time
 import warnings
 
+from claude_swap import paths
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted
+from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted, yellowed
+from claude_swap.settings import AUTOSWITCH_STRATEGIES, load_settings, merged_with_cli
 
 from . import CodexError, daemon, proxy
 from .choose import STRATEGIES, choose
@@ -90,12 +94,30 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     alias.add_argument("account", nargs="?")
     alias.add_argument("name", nargs="?")
     alias.add_argument("--unset", action="store_true")
+    for name, value, help_text in (
+        ("threshold", "PCT", "set the usage at which auto-switch leaves one account; omit to list"),
+        ("priority", "TIER", "rank an account for the priority-consume-first strategy; omit to list"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("account", nargs="?")
+        command.add_argument("value", nargs="?", metavar=value)
+        command.add_argument("--unset", action="store_true", help="go back to the default")
     remove = commands.add_parser("remove", aliases=["rm"], help="forget an inactive login")
     remove.add_argument("account")
     remove.add_argument("-y", "--yes", action="store_true")
     for name, help_text in (("disable", "skip in rotation"), ("enable", "include in rotation")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("account")
+    auto = commands.add_parser("auto", help="switch when the login in use nears a limit, once Codex is idle")
+    auto.add_argument("--once", action="store_true",
+                      help="check once and exit: 0 switched, 1 error, 2 nothing to do, 3 blocked or waiting")
+    auto.add_argument("--json", action="store_true", help="one JSON event per line")
+    auto.add_argument("--dry-run", action="store_true", help="report, but never switch")
+    auto.add_argument("--strategy", choices=AUTOSWITCH_STRATEGIES, help="which account to use; see `cswap auto --help`")
+    auto.add_argument("--threshold", type=float, metavar="PCT", help="switch line for the 5h window, or for all")
+    auto.add_argument("--weekly-threshold", type=float, metavar="PCT", help="separate switch line for the weekly windows")
+    auto.add_argument("--interval", type=float, metavar="SECONDS", help="time between checks")
+    auto.add_argument("--cooldown", type=float, metavar="SECONDS", help="minimum time between switches")
     remote = commands.add_parser("proxy", help="show or switch the account a CLIProxyAPI proxy uses")
     remote.add_argument("account", nargs="?", help="switch the proxy to this slot, email or alias")
     remote.add_argument("--setup", metavar="ADDRESS",
@@ -105,6 +127,47 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     run.add_argument("account")
     run.add_argument("args", nargs=argparse.REMAINDER)
     return parser
+
+
+def _list_policies(store: Store, name: str) -> None:
+    """The thresholds that are set, or every account's priority, as Claude's commands list them."""
+    with store.locked():
+        accounts = sorted(store.accounts, key=lambda a: a.number)
+    if name == "priority":
+        print(bolded("Account priorities (higher first; default 0):"))
+        for a in accounts:
+            print(f"  Codex Account-{a.number}  {a.label}  {a.priority}")
+        print(dimmed("Used only by the strategy priority-consume-first"))
+        return
+    print(bolded("Switch-away thresholds:"))
+    print(f"  {dimmed('global default')}  {load_settings(paths.get_backup_root()).threshold:g}%")
+    rows = [a for a in accounts if a.threshold is not None]
+    for a in rows:
+        print(f"  Codex Account-{a.number}  {a.label}  {a.threshold:g}%")
+    if not rows:
+        print(dimmed("  No per-account overrides set"))
+
+
+def show_event(event, as_json: bool) -> None:
+    """Print an auto-switch event. The names say Codex, as `cswap auto` can print Claude's too."""
+    if as_json:
+        print(json.dumps(event.to_json() | {"event": f"codex-{event.kind}"}), flush=True)
+        return
+    style = {"switch": accent, "error": yellowed, "waiting": yellowed, "notice": yellowed}.get(event.kind, dimmed)
+    print(f"{time.strftime('%H:%M:%S')}  {style(f'Codex: {event.human()}')}", flush=True)
+
+
+def _auto(args: argparse.Namespace) -> None:
+    from .auto import CodexAutoSwitch
+
+    engine = CodexAutoSwitch(merged_with_cli(load_settings(paths.get_backup_root()), args),
+                             lambda event: show_event(event, args.json), dry_run=args.dry_run)
+    if args.once:
+        sys.exit(engine.tick().value)
+    signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+    if not args.json:
+        print(dimmed("Codex auto-switch running. It switches only while Codex is idle. Ctrl-C to stop"))
+    engine.run()
 
 
 def _pick(strategy: str, as_json: bool) -> tuple[dict | None, dict]:
@@ -194,6 +257,9 @@ def main(argv: list[str], prog: str) -> None:
             if view.get("error"):
                 sys.exit(1)
             return
+        if verb == "auto":
+            _auto(args)
+            return
         if getattr(args, "account", None) == "":
             parser.error("account must not be empty")
         if verb == "proxy":
@@ -270,6 +336,13 @@ def main(argv: list[str], prog: str) -> None:
             if not args.account or bool(args.name) == args.unset:
                 parser.error("specify a name or --unset")
             account = store.edit(args.account, "alias", args.name or "")
+        elif verb in ("threshold", "priority"):
+            if not args.account and not args.unset:
+                _list_policies(store, verb)
+                return
+            if not args.account or bool(args.value) == args.unset:
+                parser.error("specify a value or --unset")
+            account = store.edit(args.account, verb, args.value)
         elif verb in ("remove", "rm"):
             with store.locked():
                 selected = store.resolve(args.account)

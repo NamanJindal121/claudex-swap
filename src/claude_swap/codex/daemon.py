@@ -2,7 +2,8 @@
 
 Codex 0.177 can reuse an in-memory login across CLI launches. The native
 credential locks guard file writes, not this server's lifetime. Never restart
-it without an explicit confirmation, or hold an auth lock while restarting.
+it without an explicit confirmation or a check that it is idle, or hold an auth
+lock while restarting.
 """
 
 from __future__ import annotations

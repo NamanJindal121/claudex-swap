@@ -472,7 +472,9 @@ class AccountsPanel(Static):
         self.watch(self.app, "theme", lambda _t: self.refresh(layout=True))
 
     def render(self) -> Text:
-        view = self.app.codex_view if self._show_minis else None
+        view = self.app.codex_view
+        if not self._show_minis and not self.app.codex_listed:
+            view = None  # the auto screen shows Codex only once there is an account to switch
         codex_accounts = tuple(codex_views.card(row) for row in view["accounts"]) if view else ()
         snap = self.app.snapshot
         self._label_width = usage_label_width(
@@ -490,6 +492,8 @@ class AccountsPanel(Static):
             result.append("\n" + view["error"], style="dim")
         if view.get("warning"):
             result.append("\n" + view["warning"], style="dim")
+        if notice := view.get("notice"):
+            result.append("\n" + notice["text"], style=palette.sev_warn)
         if view.get("proxyNote"):
             result.append("\n" + view["proxyNote"], style="dim")
         if codex_accounts:
@@ -497,7 +501,7 @@ class AccountsPanel(Static):
             result.append(self._account_panel(codex_accounts, codex=True))
         elif not view.get("error") and not view.get("proxyOnly"):
             result.append("\nNo managed Codex accounts.", style="dim")
-        for index, account in enumerate(view.get("proxyOnly", ())):
+        for index, account in enumerate(view.get("proxyOnly", ()) if self._show_minis else ()):
             result.append("\n" if index else "\n\n")
             result.append(proxy_only_text(account, palette.for_codex()))
         return result
@@ -547,8 +551,8 @@ class AccountsPanel(Static):
             if acc.is_active:
                 blocks.append(
                     fitted_card_text(
-                        acc, width, panel_width, threshold=None if codex else app.threshold_pct,
-                        weekly_threshold=None if codex else app.weekly_threshold_pct, now=now,
+                        acc, width, panel_width, threshold=app.threshold_pct,
+                        weekly_threshold=app.weekly_threshold_pct, now=now,
                         palette=palette, show_tag=show_tag(acc),
                         label_width=self._label_width,
                     )

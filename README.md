@@ -55,7 +55,7 @@ cswap list
 - **Manage accounts:** `cswap claude login` and `cswap codex login` add separate logins. Use aliases to distinguish them.
 - **Switch explicitly:** `cswap claude switch work` or `cswap codex switch work`. Unqualified account changes still target Claude.
 - **Parallel sessions:** `cswap claude run work` or `cswap codex run work` launches one account in its own profile.
-- **Claude only:** [automatic switching](#automatic-switching) applies to Claude accounts, never Codex.
+- **Automatic switching:** [`cswap auto`](#automatic-switching) covers Claude accounts. Codex accounts can [join in](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#auto-switching), once you turn that on.
 
 ### Updating
 
@@ -247,9 +247,13 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. The auto-switcher in it is for Claude accounts only so far. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. When a switch is waiting for Codex to be idle, the dashboard says why and lets you switch now. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
 <img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-watch.png" width="760" alt="cswap watch with Claude and Codex accounts under their own headings: live 5h and 7d usage bars, reset times and the active account of each">
+
+Its auto-switch page (`g`) shows what [auto-switching](#automatic-switching) would do. It only watches until you turn on switching for Claude (`l`) or Codex (`o`), and stops when you leave the page.
+
+<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-auto.png" width="760" alt="The auto-switch page: the active Claude and Codex account, the next best account of each, and a log in which Codex would switch because its 5h window is over the threshold">
 
 ### Refresh expired tokens
 

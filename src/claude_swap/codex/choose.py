@@ -30,7 +30,7 @@ def headroom(row: dict) -> float | None:
     return oauth.account_headroom(limits(row), ALL_WINDOWS)
 
 
-def _unusable(row: dict) -> str | None:
+def unusable(row: dict) -> str | None:
     """The account and why a switch to it would fail or isn't wanted, if so."""
     if row["disabled"]:
         return f"Account-{row['number']} (disabled)"
@@ -49,9 +49,9 @@ def choose(rows: list[dict], strategy: str) -> Choice:
     start = next((i for i, row in enumerate(rows) if row["active"]), None)
     current = rows[start] if start is not None else None
     others = rows[start + 1:] + rows[:start] if current else rows
-    skipped = [why for row in others if (why := _unusable(row))]
+    skipped = [why for row in others if (why := unusable(row))]
     dead = [row["number"] for row in others if signed_out(row) and not row["disabled"]]
-    others = [row for row in others if not _unusable(row)]
+    others = [row for row in others if not unusable(row)]
     here = f"staying on Codex Account-{current['number']}." if current else "nothing changed."
     if not others:
         message = f"No other Codex account to switch to, {here}"

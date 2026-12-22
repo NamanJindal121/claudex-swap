@@ -1255,8 +1255,11 @@ def _priority_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
-def _auto_command(argv: list[str]) -> None:
+def _auto_command(argv: list[str], *, codex_too: bool = False) -> None:
     """Handle `cswap auto [--once] [--json] [...]`.
+
+    ``codex_too``: also switch Codex accounts if `codex.autoSwitch` is on. That
+    runs beside Claude's engine and never affects it or the exit code.
 
     Pre-dispatched before the main parser is built, like `run` (and with the
     same limitation: `auto` must be the first argument). Runs the auto-switch
@@ -1266,6 +1269,7 @@ def _auto_command(argv: list[str]) -> None:
     (no viable target / all accounts exhausted).
     """
     import signal
+    import threading
     import time as _time
 
     parser = argparse.ArgumentParser(
@@ -1291,6 +1295,7 @@ Examples:
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch
+  cswap config set codex.autoSwitch true  # from then on, switch Codex accounts too
 
 Defaults live in settings.json in the backup root; flags override them.
         """,
@@ -1386,12 +1391,17 @@ Defaults live in settings.json in the backup root; flags override them.
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import (
         account_dialog_hint_due,
+        load_codex_settings,
         load_settings,
         merged_with_cli,
     )
 
+    printing = threading.Lock()  # keeps the two engines' lines whole
+    codex_engine = codex_thread = None
+
     def jsonl_emit(event: AutoSwitchEvent) -> None:
-        print(json.dumps(event.to_json()), flush=True)
+        with printing:
+            print(json.dumps(event.to_json()), flush=True)
 
     def human_emit(event: AutoSwitchEvent) -> None:
         stamp = _time.strftime("%H:%M:%S")
@@ -1402,7 +1412,14 @@ Defaults live in settings.json in the backup root; flags override them.
             line = yellowed(line)
         elif event.kind in ("poll", "no-switch", "sleep"):
             line = dimmed(line)
-        print(f"{stamp}  {line}", flush=True)
+        with printing:
+            print(f"{stamp}  {line}", flush=True)
+
+    def codex_emit(event: AutoSwitchEvent) -> None:
+        from claude_swap.codex.cli import show_event
+
+        with printing:
+            show_event(event, args.json)
 
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
@@ -1419,8 +1436,16 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
+        if codex_too and load_codex_settings(switcher.backup_dir).auto_switch:
+            from claude_swap.codex.auto import CodexAutoSwitch
+
+            codex_engine = CodexAutoSwitch(settings, codex_emit, dry_run=args.dry_run)
+
         if args.once:
-            sys.exit(engine.tick().value)
+            outcome = engine.tick()
+            if codex_engine:
+                codex_engine.tick()
+            sys.exit(outcome.value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
@@ -1451,6 +1476,11 @@ Defaults live in settings.json in the backup root; flags override them.
                     ),
                     file=sys.stderr,
                 )
+        if codex_engine:
+            if not args.json:
+                print(dimmed("Codex accounts too, only while Codex is idle"))
+            codex_thread = threading.Thread(target=codex_engine.run, daemon=True)
+            codex_thread.start()
         sys.exit(engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
@@ -1464,6 +1494,10 @@ Defaults live in settings.json in the backup root; flags override them.
             file=sys.stderr if args.json else sys.stdout,
         )
         sys.exit(130)
+    finally:
+        if codex_thread:
+            codex_engine.stop()
+            codex_thread.join(1)  # time to clear its notice; a restart goes on by itself
 
 
 def _config_command(argv: list[str]) -> None:
@@ -2031,7 +2065,7 @@ def main() -> None:
         _rc_command(argv[0], argv[1:])
         return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] == "auto":
-        _auto_command(argv[1:])
+        _auto_command(argv[1:], codex_too=provider is None)
         return  # only reachable in tests where sys.exit is mocked
     if argv and argv[0] == "config":
         _config_command(argv[1:])
