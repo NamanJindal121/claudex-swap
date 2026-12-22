@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from claude_swap import oauth
 
 from .store import needs_sign_in, sign_in_again
-from .views import ALL_WINDOWS, limits
+from .views import ALL_WINDOWS, limits, signed_out
 
 STRATEGIES = ("best", "next-available")
 
@@ -30,17 +30,13 @@ def headroom(row: dict) -> float | None:
     return oauth.account_headroom(limits(row), ALL_WINDOWS)
 
 
-def _dead(row: dict) -> bool:
-    return row["usage"]["state"] == "sign in again"
-
-
 def _unusable(row: dict) -> str | None:
     """The account and why a switch to it would fail or isn't wanted, if so."""
     if row["disabled"]:
         return f"Account-{row['number']} (disabled)"
     if row["running"]:
         return f"Account-{row['number']} (open in `cswap codex run`)"
-    if _dead(row):
+    if signed_out(row):
         return needs_sign_in(row["number"])
     return None
 
@@ -54,7 +50,7 @@ def choose(rows: list[dict], strategy: str) -> Choice:
     current = rows[start] if start is not None else None
     others = rows[start + 1:] + rows[:start] if current else rows
     skipped = [why for row in others if (why := _unusable(row))]
-    dead = [row["number"] for row in others if _dead(row) and not row["disabled"]]
+    dead = [row["number"] for row in others if signed_out(row) and not row["disabled"]]
     others = [row for row in others if not _unusable(row)]
     here = f"staying on Codex Account-{current['number']}." if current else "nothing changed."
     if not others:

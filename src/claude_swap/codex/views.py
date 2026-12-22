@@ -32,7 +32,7 @@ from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 
 from . import daemon
 from .auth import Login, check_storage
-from .refresh import DeadLogin
+from .refresh import NO_MATCH, DeadLogin, Unsaved
 from .store import Account, Store
 
 REUSE_S = 60  # how long the dashboard shows a reading before asking again
@@ -120,13 +120,17 @@ def fetch_usage(login: Login) -> dict:
 
 
 def _usage(login: Login) -> dict:
-    reading = fetch_usage(login)
+    store = Store()
+    # An unsaved renewal has spent this login, so don't ask with it again.
+    reading = {"state": "login expired"} if store.is_unsaved(login) else fetch_usage(login)
     if reading["state"] != "login expired":
         return reading
     try:
-        renewed = Store().renew(login)
+        renewed = store.renew(login)
     except DeadLogin:
         return {"state": "sign in again"}
+    except Unsaved as exc:
+        return {"state": "renewed login not saved", "note": exc.note}
     except (ClaudeSwitchError, OSError):
         renewed = None  # in use or locked; its owner renews it
     return fetch_usage(renewed) if renewed else reading
@@ -159,9 +163,13 @@ def _settled(entry: UsageEntry, login: Login, reuse_s: float) -> str | None:
     return "ok" if entry.last_good else "unavailable"
 
 
-def _show(row: dict, state: str, entry: UsageEntry) -> None:
+def _show(row: dict, state: str, entry: UsageEntry, note: str | None = None) -> None:
     row["entry"] = entry
     row["usage"] = {"state": state}
+    if state == "login expired" and row["active"]:  # cswap never renews the login in use
+        note = "run codex to renew it"
+    if note:
+        row["usage"]["note"] = note
     if state == "ok":
         row["usage"] |= _limits(entry.last_good)
 
@@ -172,6 +180,12 @@ def _limits(reading: dict) -> dict:
 
 def _plan_label(plan: str) -> str:
     return plan.replace("_", " ").title()
+
+
+def signed_out(row: dict) -> bool:
+    """Whether only a new sign-in makes this account usable again."""
+    usage = row["usage"]
+    return usage["state"] == "sign in again" or usage.get("note") == NO_MATCH
 
 
 def limits(row: dict) -> dict | None:
@@ -234,7 +248,7 @@ def _ask(pending: list[tuple[dict, Login]], cache: UsageStore, identities: dict)
             entry = replace(entry, last_error=outcome.error)
         elif not outcome.sentinel:
             entry = UsageEntry(last_good=outcome.usage, fetched_at=now, age_s=0.0)
-        _show(row, reading["state"], entry)
+        _show(row, reading["state"], entry, reading.get("note"))
 
 
 ACCOUNT_KEYS = ("number", "email", "alias", "workspace", "disabled", "label")
@@ -285,7 +299,7 @@ def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False
                     login = None
                 if not login or login.uid != account.uid or store.is_dead(login):
                     _show(row, "sign in again", entry)
-                elif state := _settled(entry, login, reuse_s):
+                elif not store.is_unsaved(login) and (state := _settled(entry, login, reuse_s)):
                     _show(row, state, entry)
                 else:
                     pending.append((row, login))
@@ -366,17 +380,18 @@ def _measurement(reading: dict) -> dict:
     return measurement
 
 
-def _drawn(state: str, entry: UsageEntry) -> UsageEntry:
-    """The entry as Claude's views draw one. "sign in again" is a note of its
-    own, so old numbers can't hide it. Other failures are shown with them."""
+def _drawn(usage: dict, entry: UsageEntry) -> UsageEntry:
+    """The entry as Claude's views draw one. What needs a new sign-in or a save is
+    a note of its own, so old numbers can't hide it. Other failures are shown with them."""
+    state = usage["state"]
     if state == "API key":
         return UsageEntry(sentinel=USAGE_API_KEY)
     if entry.last_good:
         entry = replace(entry, last_good=_measurement(entry.last_good))
-    if state == "sign in again":
-        return replace(entry, sentinel=state)
+    if state in ("sign in again", "renewed login not saved"):
+        return replace(entry, sentinel=", ".join(usage.values()))
     if state == "login expired":
-        return replace(entry, last_error=state)
+        return replace(entry, last_error=", ".join(usage.values()))
     return entry
 
 
@@ -392,7 +407,7 @@ def card(row: dict) -> AccountSnapshot:
         number=row["number"], email=label, alias=row["alias"] or "",
         org_name=workspace[:8], org_uuid=workspace, is_active=row["active"],
         disabled=row["disabled"], kind="oauth" if workspace else "api_key",
-        switchable=True, usage=_drawn(row["usage"]["state"], entry),
+        switchable=True, usage=_drawn(row["usage"], entry),
         subscription_plan=plan or None,
     )
 
