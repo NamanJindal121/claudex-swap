@@ -21,6 +21,7 @@ When there is a Codex account index or a configured proxy, `list --json` and `st
 | `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage.state` is not `ok` but an earlier check succeeded | The last numbers and their age. `lastGoodUsage` has the `windows` and `scoped` of `usage`, without a `state`. |
 | `usageError` | `usage.state` is `unavailable` or `rate limited` and the request failed | The failure by kind, e.g. `http-429`, `timeout`, `bad-response`. The login states (`login expired`, `renewed login not saved`, `sign in again`, `API key`) are their own reason. |
 | `usageRetryAt` | with `usageError` | Calls before this time repeat the answer without a new request. |
+| `threshold` | a per-account threshold is set with `cswap codex threshold` | e.g. `85.0`; absent otherwise. |
 | `usableAt` | the account is at a limit (`list` rows only) | ISO-8601: when it can be used again, the reset of its last full window. Every entry of `windows` counts; `scoped` ones do not. Judged on the last reading if it is at most five minutes old. |
 
 `--usable-first` orders the rows as it does [for Claude](#optional-row-fields).
@@ -75,7 +76,7 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 
-Events about Codex accounts have kinds that start with `codex-`. They appear only with `codex.autoSwitch` on, or in `cswap codex auto --json`. Two have no Claude counterpart: `codex-waiting` (a switch waits until Codex is idle; `to` is the account, `waitingFor` lists what is running) and `codex-notice` (`message`: something to do after a switch).
+Events about Codex accounts have kinds that start with `codex-`. They appear only with `codex.autoSwitch` on, or in `cswap codex auto --json`. Two have no Claude counterpart: `codex-waiting` (a switch waits until Codex is idle; `to` is the account, `waitingFor` lists what is running, and with `dryRun` it only would wait) and `codex-notice` (`message`: something to do after a switch).
 
 ## `cswap tokens --json`
 

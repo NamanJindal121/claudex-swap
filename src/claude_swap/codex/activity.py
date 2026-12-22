@@ -43,6 +43,12 @@ class Activity:
     def running(self) -> tuple[str, ...]:
         return self.replies + self.commands
 
+    @property
+    def summary(self) -> str:
+        """What is running, in a few words. Only for when something is."""
+        more = f" (and {len(self.running) - 1} more)" if len(self.running) > 1 else ""
+        return self.running[0] + more
+
 
 class _Server:
     """One connection. Reads on a thread, so that no answer can block forever."""

@@ -247,9 +247,13 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. Its auto-switch page is for Claude accounts only so far. When `cswap auto` is waiting to switch Codex, the dashboard says why and lets you switch now. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. When a switch is waiting for Codex to be idle, the dashboard says why and lets you switch now. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
 <img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-watch.png" width="760" alt="cswap watch with Claude and Codex accounts under their own headings: live 5h and 7d usage bars, reset times and the active account of each">
+
+Its auto-switch page (`g`) shows what [auto-switching](#automatic-switching) would do. It only watches until you turn on switching for Claude (`l`) or Codex (`o`), and stops when you leave the page.
+
+<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-auto.png" width="760" alt="The auto-switch page: the active Claude and Codex account, the next best account of each, and a log in which Codex would switch because its 5h window is over the threshold">
 
 ### Refresh expired tokens
 

@@ -35,7 +35,7 @@ CODEX = [account("personal", HOME, "plus", (6, 262), (21, 8130)), account("work"
 PICTURES = {
     "claudex-swap-list.png": ("list", 17, CLAUDE, CODEX[1:]),
     "tui-watch.png": ("watch", 25, CLAUDE, CODEX),
-    "tui-auto.png": ("tui", 40, CLAUDE, CODEX),
+    "tui-auto.png": ("tui", 30, CLAUDE, CODEX),
     "cswap-list.png": ("list", 23, [
         account("work", WORK, MAX, (37, 151), (62, 3905), model=("Fable", 88, 3905)),
         account("personal", HOME, PRO, (24, 96), (45, 7315), later=503),

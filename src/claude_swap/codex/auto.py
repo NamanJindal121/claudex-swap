@@ -54,11 +54,14 @@ class WaitingEvent(AutoSwitchEvent):
     to_ref: dict
     waiting_for: tuple[str, ...]
     message: str
+    dry_run: bool = False
 
     def _fields(self) -> dict:
-        return {"to": self.to_ref, "waitingFor": list(self.waiting_for)}
+        return {"to": self.to_ref, "waitingFor": list(self.waiting_for), "dryRun": self.dry_run}
 
     def human(self) -> str:
+        if self.dry_run:
+            return f"[dry-run] would wait to switch to {self.message}"
         return (f"{self.message}. To switch now, run `cswap codex switch {self.to_ref['number']} "
                 "--restart-daemon`. It stops background commands, and replies that take over a minute")
 
@@ -246,6 +249,10 @@ class CodexAutoSwitch:
         event = SwitchEvent(trigger=trigger, from_ref=_ref(active), to_ref=_ref(target), dry_run=self.dry_run)
         work = activity()
         if work and work.running:
+            if self.dry_run:
+                self._emit(WaitingEvent(to_ref=_ref(target), waiting_for=work.running, dry_run=True,
+                                        message=f"{target['label']}: {work.summary}"))
+                return TickOutcome.BLOCKED
             return self._wait(target, work, f"Waiting to switch to {target['label']}")
         if self.dry_run:
             self._emit(event)
@@ -318,8 +325,7 @@ class CodexAutoSwitch:
 
     def _wait(self, target: dict, work: Activity, message: str) -> TickOutcome:
         self._waiting = True
-        more = f" (and {len(work.running) - 1} more)" if len(work.running) > 1 else ""
-        message = f"{message}: {work.running[0]}{more}"
+        message = f"{message}: {work.summary}"
         self._note(message + ".", to=target["uid"], stops=work.commands)
         self._emit(WaitingEvent(to_ref=_ref(target), waiting_for=work.running, message=message))
         return TickOutcome.BLOCKED

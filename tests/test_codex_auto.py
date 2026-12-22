@@ -254,6 +254,10 @@ def test_failed_reply_is_named_after_the_switch(engine):
 def test_dry_run_changes_nothing(engine, store, pair):  # noqa: F811
     engine.dry_run = True
     assert engine.check(used(100, 0), used(0, 0), IDLE).dry_run
+    # Nothing waits, so there is nothing to switch now and no reason to ask Codex again soon.
+    event = engine.check(used(100, 0), used(0, 0), TURN)
+    assert event.human() == f"[dry-run] would wait to switch to office: {TURN.running[0]}"
+    assert event.to_json()["dryRun"] and not engine._waiting and auto.notice() is None
     assert engine.check(used(100, 0), used(0, 0), TURN).kind == "waiting"
     assert engine.active() == pair[0].uid and auto.notice() is None
     assert not (store.root / "autoswitch.json").exists()

@@ -1,6 +1,11 @@
 """Which Codex account auto-switch moves to: Claude's rules on Codex's numbers.
 
 Works on the rows of ``views.snapshot(internal=True)`` and changes nothing.
+
+It calls private methods and functions of ``autoswitch``, which upstream may rename or
+change. ``test_strategies``, ``test_order_of_several_accounts`` and
+``test_does_not_bounce_when_every_account_is_over_its_line`` in
+``tests/test_codex_auto.py`` fail when that breaks the ranking.
 """
 
 from __future__ import annotations
