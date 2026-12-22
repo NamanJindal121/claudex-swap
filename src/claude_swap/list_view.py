@@ -282,10 +282,12 @@ def account_header(
     plan: dict | None,
     plan_age: str | None,
     usable_in: str | None = None,
+    proxy: bool = False,
 ) -> Text:
     """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
     dim, the alias bold in the accent, the email muted (bold when there is
     no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour).
+    ``proxy`` adds a quieter PROXY badge: the account a Codex proxy uses.
     ``usable_in`` (``cswap list --usable-first``) ends the line with
     ``· usable in 40m`` for an account at its limit."""
     text = Text()
@@ -305,6 +307,12 @@ def account_header(
             )
         else:
             text.append("[ACTIVE]")
+    if proxy:
+        text.append("  ")
+        if printer.colors_enabled():
+            text.append(" PROXY ", style=f"bold {palette.accent} on {palette.track}")
+        else:
+            text.append("[PROXY]")
     if disabled:
         text.append("  (disabled)", style=palette.muted)
     if plan:

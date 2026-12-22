@@ -3,7 +3,8 @@
 Codex's server keeps the login it started with, so a switch reaches open
 sessions only through a restart, which interrupts running replies and stops
 background commands. The engine therefore switches only when ``activity``
-reports neither, and not at all when it can't tell.
+reports neither, and not at all when it can't tell. It changes this computer's
+account only, and never contacts a proxy.
 
 It shares Claude's limits, cooldown, interval and event types, and never prints.
 The cooldown and an unfinished restart are kept in ``.cswap/autoswitch.json``.
@@ -138,7 +139,7 @@ class CodexAutoSwitch:
 
     def _tick(self) -> TickOutcome:
         store = Store()
-        view = snapshot(status=True, internal=True, reuse_s=REUSE_S)
+        view = snapshot(status=True, internal=True, reuse_s=REUSE_S, ask_proxy=False)
         if view.get("error"):
             raise CodexError(view["error"])
         if not view["accounts"]:
@@ -162,7 +163,7 @@ class CodexAutoSwitch:
             self._emit(NoSwitchEvent(reason=reason, detail=detail))
             return TickOutcome.NO_ACTION
 
-        rows = snapshot(internal=True, reuse_s=REUSE_S)["accounts"]
+        rows = snapshot(internal=True, reuse_s=REUSE_S, ask_proxy=False)["accounts"]
         if not any(row["active"] and row["uid"] == active["uid"] for row in rows):
             self._emit(NoSwitchEvent(reason="account-changed"))
             return TickOutcome.NO_ACTION

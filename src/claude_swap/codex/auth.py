@@ -13,6 +13,7 @@ import re
 import time
 import tomllib
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from . import CodexError
@@ -75,6 +76,21 @@ class Login:
     @property
     def expired(self) -> bool:
         return self.expires is not None and self.expires <= time.time()
+
+    @property
+    def renewal_due(self) -> bool:
+        """Whether Codex renews this login the next time it uses it. As in Codex 0.179.0:
+        from five minutes before it expires, or eight days after the last renewal if the
+        token doesn't say when it expires."""
+        if not self.access or not json.loads(self.raw)["tokens"].get("refresh_token"):
+            return False
+        if self.expires is not None:
+            return self.expires <= time.time() + 300
+        try:
+            last = datetime.fromisoformat(json.loads(self.raw)["last_refresh"])
+            return time.time() - last.timestamp() > 8 * 86400
+        except (KeyError, TypeError, ValueError):
+            return False
 
     @classmethod
     def parse(cls, raw: bytes) -> Login:

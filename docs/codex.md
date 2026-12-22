@@ -4,7 +4,7 @@ Claudex-Swap adds Codex to `cswap`; the original `claude-swap` package does not 
 
 ## First switch
 
-If you already use Codex, **save your current login before you switch**. Use `cswap codex login` for the next account, not `codex logout` or another plain `codex login`. Replacing the live login outside cswap can lose the only copy of that login.
+If you already use Codex, **save your current login before you switch**. Use `cswap codex login` for the next account, not `codex logout` or another plain `codex login`. Those sign the current account out at OpenAI too, so a saved copy stops working as well, and you have to sign in to that account again.
 
 ```bash
 cswap codex add --alias personal   # register the login used by plain codex
@@ -16,7 +16,7 @@ cswap status                       # check both active accounts and their usage
 cswap codex switch personal
 ```
 
-No live login yet? Skip `add`, use `cswap codex login --alias personal`, then `cswap codex switch personal`. A new `login` does not activate the account. `--device-auth` uses Codex's device flow. `--with-api-key` reads a key from stdin or a hidden prompt. Do not put a key in the command line.
+No live login yet? Skip `add`, use `cswap codex login --alias personal`, then `cswap codex switch personal`. A new `login` does not activate the account. `--device-auth` signs in with a code you enter on any device, for a machine without a browser. The dashboard's "Add account" offers both. `--with-api-key` reads a key from stdin or a hidden prompt. Do not put a key in the command line.
 
 ## If `/status` shows the previous login
 
@@ -46,7 +46,7 @@ Both strategies count an account's main limits, not extra ones that cover a sing
 
 `list`, `status`, `alias`, the dashboard and `watch` show Claude first and Codex second once Codex is configured. Use `cswap claude list` or `cswap codex list` for one service. Both prefixes work with `status`, `alias`, `add`, `login`, `switch`, `remove`, `enable`, `disable` and `run`. Scripts can still use `--provider claude` or `--provider codex` with `list`, `status`, `alias`, `switch`, `remove`, `enable` and `disable`.
 
-Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard or `watch` press `s`, choose a Codex row and press Enter. `s` is offered only when there is another account to switch to. The dashboard's add, disable / enable and remove menus list both services. There, Codex accounts are added by signing in through a browser or from the current login; use `cswap codex login` for a device code, an API key, or a new sign-in to a saved account. The account in use can't be removed, and neither can one open in `cswap codex run`. The menu bar, import/export, purge and directory mappings remain Claude-only.
+Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard or `watch` press `s`, choose a Codex row and press Enter. `s` is offered only when there is another account to switch to. The dashboard's add, disable / enable and remove menus list both services. There, Codex accounts are added by signing in, through a browser or with a device code, or from the current login; use `cswap codex login` for an API key or a new sign-in to a saved account. The account in use can't be removed, and neither can one open in `cswap codex run`. The menu bar, import/export, purge and directory mappings remain Claude-only.
 
 ## Auto-switching
 
@@ -74,11 +74,30 @@ For registered ChatGPT logins, cswap reads the primary and secondary limits dire
 
 When a check fails, the last numbers stay, as they do for Claude accounts. Once they are three minutes old they are headed by their age and the failure, for example `last read 6m ago (http-429)`. cswap then waits before it asks again, even if you press `f`: 30 seconds after the first failure, doubling up to 10 minutes, or longer if the server says so. Numbers belong to the account, not to its slot, so a reused slot starts empty.
 
-When a saved login has expired, a usage check renews it with the same request Codex sends and saves the new login. The live login is left to Codex: a refresh token works only once, and if cswap and a running Codex sent it at the same moment, one of them would be refused. If it has expired, the usage says `login expired, run codex to renew it`. A login in a `cswap codex run` session is left to that session. `renewed login not saved` means the renewal worked but the new login couldn't replace the saved one. cswap keeps it and finishes the save at the next check, switch or run. A renewed login that doesn't match the account is kept too, but never put in its place. `sign in again` means the server refused the renewal for good: use `cswap codex login <slot>`, or `codex login` for the live account. The last two states replace the usage bars; only `last seen 53% used · 2h ago` stays below them.
+When a saved login has expired, a usage check renews it with the same request Codex sends and saves the new login. The live login is left to Codex: a refresh token works only once, and if cswap and a running Codex sent it at the same moment, one of them would be refused. If it has expired, the usage says `login expired, run codex to renew it`. A login in a `cswap codex run` session is left to that session. `renewed login not saved` means the renewal worked but the new login couldn't replace the saved one. cswap keeps it and finishes the save at the next check, switch or run. A renewed login that doesn't match the account is kept too, but never put in its place. `sign in again` means the server refused the renewal for good. The command to run is shown with it: `cswap codex login <slot>`, or `codex login` for the live account. The last two states replace the usage bars; only `last seen 53% used · 2h ago` stays below them.
+
+## The account a proxy uses
+
+If you run a [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) proxy with ChatGPT accounts and its [`account-switch` plugin](https://github.com/Chaitanya-Keyal/cpa-plugin-account-switch), cswap can show and change the account the proxy uses. Install the plugin on the proxy first; its README has the steps. Without this setup, nothing changes and nothing is contacted.
+
+```bash
+cswap codex proxy --setup https://proxy.example.com   # asks for the proxy's key, or reads it from stdin
+cswap codex proxy                                     # the proxy's accounts and the one in use
+cswap codex proxy work                                # switch the proxy; this computer keeps its account
+cswap codex proxy --off                               # forget the address and the key
+```
+
+`cswap list`, the dashboard and `watch` then mark the account the proxy uses with `PROXY`, beside `ACTIVE` for this computer. An account that only the proxy has gets one line without bars. If several such accounts share an email, their workspace IDs appear in brackets. On the dashboard's switch page, and in `watch` after `s`, Enter switches this computer and `p` switches the proxy. For both, press `p`, wait for confirmation, then press Enter. If the proxy doesn't confirm the switch, check with `cswap codex proxy` before trying again: it may have switched even if its answer was lost.
+
+- **The proxy has its own logins.** cswap never copies one to or from it, because a refresh token works only once. Sign in to each account on the proxy too. An account counts as the same one if both the email and the ChatGPT account ID match.
+- **The usage bars already include the proxy.** The limits belong to the ChatGPT account, so what the proxy uses counts in the same numbers.
+- **A slow proxy doesn't hold up a list.** cswap asks it in parallel with the usage checks and waits up to two seconds. Without an answer, one line says so and the mark is missing. The dashboard asks again every 30 seconds, or when you press `f`.
+- **The key** is sent only to the address you saved, over HTTPS or to this computer (`http://localhost`), and never along a redirect.
 
 ## Storage and concurrency
 
 - The live Codex home is `$CODEX_HOME`, defaulting to `~/.codex`. Managing the live login requires a single, file-backed `auth.json` (ChatGPT or API key). Explicit `keyring`, `auto`, `ephemeral`, linked auth files and multi-session documents are unsupported. cswap does not change your live Codex config or OS keyring. Do not use this integration with centrally enforced authentication settings or custom endpoints.
-- The index is `$CODEX_HOME/.cswap/accounts.json`. Saved credentials are in `$CODEX_HOME/.cswap/<account-id>/auth.json`. Login uses a temporary `.cswap/signin-*/` home. A renewed login that couldn't be saved waits in `renewal.json` beside that account's `auth.json`; signing in again or removing the account deletes it. The index contains identifiers and display information, not login tokens. The last usage readings are in `$CODEX_HOME/.cswap/usage.json`. **Protect the whole directory like a password**: inactive logins are plaintext Codex files. On POSIX the managed directories are 0700 and credentials are 0600. On Windows use a private user directory. `cswap purge` does not remove Codex profiles.
+- The index is `$CODEX_HOME/.cswap/accounts.json`. Saved credentials are in `$CODEX_HOME/.cswap/<account-id>/auth.json`. Login uses a temporary `.cswap/signin-*/` home. A renewed login that couldn't be saved waits in `renewal.json` beside that account's `auth.json`; signing in again or removing the account deletes it. The index contains identifiers and display information, not login tokens. The last usage readings are in `$CODEX_HOME/.cswap/usage.json`, and a proxy's address and key in `proxy.json`. **Protect the whole directory like a password**: inactive logins are plaintext Codex files. On POSIX the managed directories are 0700 and credentials are 0600. On Windows use a private user directory. `cswap purge` does not remove Codex profiles.
 - The live account's credential lives in the normal `auth.json`, not a second active copy in a profile. Close plain Codex and IDE clients before switching and start a new session afterwards. Native write locks guard the file update, not the lifetime of an external client. cswap also holds them while it renews a saved login, because a refresh token works only once. Existing processes may retain the old login. Environment overrides and remote servers can also select a different account.
+- Codex takes no lock while it renews the live login. If you switch when that login has expired or is within five minutes of it, Codex may be doing so. cswap then leaves a copy of the login in `other_sessions` in `auth.json`, where Codex saves the renewed one, waits up to five seconds, and takes it out again. Other cswap commands wait meanwhile. The renewed login is still lost, and the account needs a new sign-in, if the renewal takes longer than that, if Codex renews earlier because the server refused the login, if you switch to an API key, or with Codex older than 0.178.
 - `run` uses a persistent, isolated `CODEX_HOME` and requires Codex with `--no-daemon`. Use an interactive session or `-- exec [--json] [prompt]`. Arbitrary subcommands and configuration overrides are not forwarded. Do not sign out or change accounts inside this session. Different inactive accounts can run in parallel. A running profile cannot be switched, replaced, removed or run again through cswap. For the active account just run `codex`. Isolated profiles start with selected model and presentation preferences, not shared history, project trust, or MCP configuration. Ordinary switches use the normal home, **including its existing conversation history**. They are not a data isolation boundary.

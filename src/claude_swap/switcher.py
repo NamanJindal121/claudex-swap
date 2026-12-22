@@ -280,20 +280,21 @@ SENTINEL_NOTES = {
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
-    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
+    USAGE_NO_CREDENTIALS: "no credentials — run: cswap login",
+    USAGE_RELOGIN_REQUIRED: "re-login needed — run: cswap login",
 }
 
 
 def sentinel_note(sentinel: str, account_num: str | int | None = None) -> str:
     """The note shown under an account in a sentinel state.
 
-    The re-login note ends in the command that repairs it. That command takes
-    the account's number when the caller has one, which pre-fills the
+    The notes that need a new sign-in end in the command for it. That command
+    takes the account's number when the caller has one, which pre-fills the
     account's address on the sign-in page; without a number it still repairs
     the account once the browser signs that account in.
     """
     note = SENTINEL_NOTES.get(sentinel, sentinel)
-    if sentinel == USAGE_RELOGIN_REQUIRED and account_num is not None:
+    if sentinel in (USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED) and account_num is not None:
         return f"{note} {account_num}"
     return note
 
@@ -550,7 +551,7 @@ def _bar_row_widths(
 def account_heading(
     num: int | str, email: str, *, alias: str, active: bool, disabled: bool,
     tag: str | None, plan: dict | None, now: float, layout: BarLayout | None,
-    usable_in: str | None = None,
+    usable_in: str | None = None, proxy: bool = False,
 ) -> str:
     """One list header, in the same layout as the usage rows below it."""
     if layout is not None:
@@ -562,7 +563,7 @@ def account_heading(
         header = list_view.account_header(
             layout.palette, num, email, alias=alias, tag=tag, active=active,
             disabled=disabled, plan=plan["plan"] if plan else None,
-            plan_age=plan_age, usable_in=usable_in,
+            plan_age=plan_age, usable_in=usable_in, proxy=proxy,
         )
         return list_view.to_ansi(header)
     suffix = f" {muted(f'[{tag}]')}" if tag else ""
@@ -570,6 +571,8 @@ def account_heading(
     markers = ""
     if active:
         markers += f" {bold_accent('(active)')}"
+    if proxy:
+        markers += f" {bold_accent('(proxy)')}"
     if disabled:
         markers += f" {muted('(disabled)')}"
     markers += _plan_marker(plan, now)

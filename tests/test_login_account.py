@@ -688,12 +688,14 @@ def test_add_on_an_account_already_saved_points_at_login(
     assert "cswap login" in out
 
 
-def test_the_relogin_note_names_the_account_when_it_is_known():
+def test_the_sign_in_notes_name_the_account_when_it_is_known():
     from claude_swap.switcher import (
-        SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, USAGE_API_KEY, sentinel_note,
+        SENTINEL_NOTES, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_API_KEY, sentinel_note,
     )
 
-    assert sentinel_note(USAGE_RELOGIN_REQUIRED, 3).endswith("run: cswap login 3")
+    assert sentinel_note(USAGE_RELOGIN_REQUIRED, 3) == "re-login needed — run: cswap login 3"
     assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("run: cswap login")
+    assert sentinel_note(USAGE_NO_CREDENTIALS, 3) == "no credentials — run: cswap login 3"
+    assert sentinel_note(USAGE_NO_CREDENTIALS).endswith("run: cswap login")
     assert sentinel_note(USAGE_API_KEY, 3) == SENTINEL_NOTES[USAGE_API_KEY]
     assert sentinel_note("some other state", 3) == "some other state"

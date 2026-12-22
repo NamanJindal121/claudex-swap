@@ -1,15 +1,16 @@
 """Codex auto-switching: when it switches, when it must not, and what it says."""
 
 import json
+import time
 from unittest.mock import Mock
 
 import pytest
 
-from claude_swap.codex import CodexError, activity as activity_module, auto, daemon, views
+from claude_swap.codex import CodexError, activity as activity_module, auto, daemon, proxy, views
 from claude_swap.codex.activity import Activity
 from claude_swap.codex.auth import Login
 from claude_swap.settings import AutoSwitchSettings
-from tests.test_codex import invoke, pair, store, used  # noqa: F401
+from tests.test_codex import chat, invoke, pair, store, used  # noqa: F401
 
 IDLE = Activity()
 TURN = Activity(replies=("a reply is still running in ~/work",))
@@ -99,6 +100,26 @@ def test_work_started_after_the_switch_delays_the_restart(engine, pair):  # noqa
     engine.restart.assert_not_called()
     engine.check(used(100, 0), used(0, 0), IDLE)
     engine.restart.assert_called_once_with(pair[1].uid)
+
+
+def test_never_contacts_the_proxy(engine, pair, monkeypatch):  # noqa: F811
+    # Every request to a proxy starts by loading its address.
+    load = Mock(return_value=None)
+    monkeypatch.setattr(proxy, "load", load)
+    assert engine.check(used(10, 90), used(0, 0), TURN).kind == "waiting"
+    assert engine.check(used(10, 90), used(0, 0), IDLE, IDLE).kind == "switch"
+    assert engine.active() == pair[1].uid
+    load.assert_not_called()
+
+
+def test_restarts_only_after_waiting_for_a_renewal(engine, store, pair):  # noqa: F811
+    live = store.home / "auth.json"
+    live.write_bytes(chat("one", expires=int(time.time()) + 60))
+    seen = []
+    engine.restart.side_effect = lambda _uid: seen.append(
+        ("other_sessions" in json.loads(live.read_bytes()), store.journal.exists()))
+    engine.check(used(100, 0), used(0, 0), IDLE, IDLE)
+    assert engine.active() == pair[1].uid and seen == [(False, False)]
 
 
 def test_failed_restart_is_tried_once_more(engine, pair):  # noqa: F811

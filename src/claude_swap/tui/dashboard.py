@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Callable
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.screen import Screen
-from textual.widgets import Footer, ListView, Static
+from textual.widgets import Footer, ListItem, ListView, Static
 
 from claude_swap.codex import views as codex_views
 from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
@@ -36,6 +36,7 @@ from claude_swap.tui.widgets import (
     AccountsPanel,
     CodexItem,
     MenuItem,
+    ProxyItem,
     ServiceHeading,
 )
 
@@ -190,6 +191,7 @@ class DashboardScreen(Screen):
             ],
             [
                 ("Sign in to another account…", "add-codex-signin"),
+                ("Sign in with a device code…", "add-codex-device"),
                 ("From current Codex login", "add-codex-login"),
             ] if self.app.codex_offered else [],
         )
@@ -284,6 +286,7 @@ class DashboardScreen(Screen):
             "add-login": app.action_add_current,
             "add-token": app.action_add_token,
             "add-codex-signin": app.action_add_codex_signin,
+            "add-codex-device": partial(app.action_add_codex_signin, "--device-auth"),
             "add-codex-login": app.action_add_codex_current,
             "quit": app.exit,
         }
@@ -369,18 +372,21 @@ class AccountListScreen(Screen):
         rows = view.get("accounts", [])
         note = self.query_one("#codex-note", Static)
         notice = view.get("notice") or {}
-        message = view.get("error") or view.get("warning") or notice.get("text")
+        only = view.get("proxyOnly", [])
+        message = (view.get("error") or view.get("warning") or notice.get("text")
+                   or view.get("proxyNote"))
         note.display = bool(message)
         if message:
             note.update(f"Codex: {message}")
         listview = self.query_one("#accounts", ListView)
         entries = [(acc.number, partial(AccountItem, acc)) for acc in snap.accounts]
-        if rows:
+        if rows or only:
             # A heading is a list row too: its "" keeps _numbers in step with the list.
             if entries:
                 entries.insert(0, ("", partial(ServiceHeading, "Claude Code")))
             entries.append(("", partial(ServiceHeading, "Codex", classes="codex")))
             entries += [("codex:" + row["uid"], partial(CodexItem, row)) for row in rows]
+            entries += [("proxy:" + acc["id"], partial(ProxyItem, acc)) for acc in only]
         numbers = [key for key, _ in entries]
         if numbers != self._numbers:
             previous = listview.index
@@ -396,7 +402,35 @@ class AccountListScreen(Screen):
                 item.set_account(acc)
             for item, row in zip(listview.query(CodexItem), rows):
                 item.set_row(row)
+            for item, acc in zip(listview.query(ProxyItem), only):
+                item.set_account(acc)
         self._flash_updated(snap, listview)
+
+    def _choose(self, item: ListItem | None) -> bool:
+        """Switch this computer to the row's account, or say why it can't.
+        True if there is nothing left to choose."""
+        if self.app.busy:
+            self.app.notify("Another action is still running", severity="warning")
+            return False
+        if isinstance(item, CodexItem):
+            self.app.do_switch_codex(item.number, item.uid)
+        elif isinstance(item, AccountItem):
+            self.app.do_switch(item.acc)
+        else:
+            if isinstance(item, ProxyItem):
+                self.app.notify(
+                    f"{item.account['email']} has no login on this computer. "
+                    "Add one: cswap codex login", title="Only on the proxy", severity="warning")
+            return False
+        return not item.active
+
+    def action_use_on_proxy(self) -> None:
+        """Switch the Codex proxy to the row's account. The page stays open."""
+        item = self.query_one("#accounts", ListView).highlighted_child
+        if isinstance(item, CodexItem):
+            self.app.do_switch_proxy(row=self.app.codex_row(item.uid))
+        elif isinstance(item, ProxyItem):
+            self.app.do_switch_proxy(only=item.account)
 
     def _index_after_build(self, previous: int | None) -> int | None:
         """Where the cursor lands after the list is (re)built. One left on an
@@ -414,6 +448,12 @@ class AccountListScreen(Screen):
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         _show_heading(event)
+        self.refresh_bindings()  # the proxy key comes and goes with the row
+
+    def _proxy_can_use(self) -> bool:
+        """Whether the highlighted row is one to switch the Codex proxy to."""
+        item = self.query_one("#accounts", ListView).highlighted_child
+        return self.app.proxy_set_up and isinstance(item, (CodexItem, ProxyItem))
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
@@ -448,6 +488,7 @@ class SwitchScreen(AccountListScreen):
         # so "Switch" is visible in the footer; the action delegates right back
         # to the list cursor, so behavior is identical.
         Binding("enter", "select_highlighted", "Switch", priority=True),
+        Binding("p", "use_on_proxy", "Switch proxy"),
         # One key, two labels: check_action shows the one that fits.
         Binding("b", "best_pick(False)", "Best pick"),
         Binding("b", "best_pick(True)", "Best Claude pick"),
@@ -464,22 +505,15 @@ class SwitchScreen(AccountListScreen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action == "best_pick":  # Claude accounts only
             return parameters == (self.app.codex_listed,) and any(
-                not key.startswith("codex:") for key in self.app.switch_targets or ()
+                not key.startswith(("codex:", "proxy:")) for key in self.app.switch_targets or ()
             )
-        return True
+        return action != "use_on_proxy" or self._proxy_can_use()
 
     def action_best_pick(self, _codex_listed: bool) -> None:
         self.app.action_switch_best()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
-        item = event.item
-        if isinstance(item, CodexItem):
-            self.app.do_switch_codex(item.number, item.uid)
-        elif isinstance(item, AccountItem):
-            self.app.do_switch(item.acc)
-        else:
-            return
-        if not item.active:
+        if self._choose(event.item):
             self.app.pop_screen()
 
     def action_select_highlighted(self) -> None:
@@ -505,6 +539,7 @@ class WatchScreen(AccountListScreen):
     BINDINGS = [
         Binding("s", "start_select", "Switch"),
         Binding("enter", "select_highlighted", "Confirm", priority=True),
+        Binding("p", "use_on_proxy", "Switch proxy"),
         Binding("f", "app.refresh_full", "Refresh", show=False),
         Binding("escape,q", "back", "Back"),
         # priority: the focused ListView would move its cursor instead of scrolling.
@@ -534,6 +569,8 @@ class WatchScreen(AccountListScreen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action == "select_highlighted" and not self._selecting:
             return False  # hidden and inert until selection is armed
+        if action == "use_on_proxy":
+            return self._selecting and self._proxy_can_use()
         if action == "start_select":
             return not self._selecting and bool(self.app.switch_targets)
         return True
@@ -565,14 +602,7 @@ class WatchScreen(AccountListScreen):
         if not self._selecting:
             event.list_view.index = None  # a click while just watching
             return
-        item = event.item
-        if isinstance(item, CodexItem):
-            self.app.do_switch_codex(item.number, item.uid)
-        elif isinstance(item, AccountItem):
-            self.app.do_switch(item.acc)
-        else:
-            return
-        if not item.active:
+        if self._choose(event.item):
             self._set_selecting(False)  # stay here, keep watching
 
     def action_select_highlighted(self) -> None:
