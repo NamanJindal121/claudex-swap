@@ -9,9 +9,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from claude_swap import update_check
 from claude_swap.update_check import (
     CACHE_TTL,
     FAILURE_TTL,
+    _Lookup,
     _detect_install_method,
     _installed_version_on_disk,
     check_for_update,
@@ -20,10 +22,21 @@ from claude_swap.update_check import (
 )
 
 
+class _Dist:
+    """Installed package metadata, with or without a ``direct_url.json``."""
+
+    def __init__(self, direct_url):
+        self._direct_url = direct_url
+
+    def read_text(self, name):
+        assert name == "direct_url.json"
+        return self._direct_url
+
+
 @pytest.fixture(autouse=True)
-def upstream_distribution(monkeypatch):
-    # Exercise the PyPI updater only in its original distribution context.
-    monkeypatch.setattr("claude_swap.update_check.DISTRIBUTION", "claude-swap")
+def installed_from_pypi(monkeypatch):
+    # The suite runs from a checkout, which has a direct_url.json.
+    monkeypatch.setattr("importlib.metadata.distribution", lambda name: _Dist(None))
 
 
 def _make_pypi_response(version: str) -> MagicMock:
@@ -40,7 +53,7 @@ def _uv_pip_list(rows: list[dict]) -> MagicMock:
     return MagicMock(returncode=0, stdout=json.dumps(rows))
 
 
-_OUTDATED = [{"name": "claude-swap", "version": "0.27.2", "latest_version": "0.28.0"}]
+_OUTDATED = [{"name": "claudex-swap", "version": "0.27.2", "latest_version": "0.28.0"}]
 
 
 def _write_cache(path, version, timestamp=None):
@@ -53,6 +66,16 @@ def _write_cache(path, version, timestamp=None):
 
 
 class TestCheckForUpdate:
+    @patch("claude_swap.update_check.urllib.request.urlopen")
+    def test_ignores_the_original_tool(self, mock_urlopen, monkeypatch):
+        # claude-swap has its own releases, and its cached answer is in the same folder.
+        monkeypatch.setattr("claude_swap.update_check._detect_install_method", lambda: None)
+        _write_cache(update_check.CACHE_PATH.with_name("update_check.json"), "9.9.9")
+        mock_urlopen.return_value = _make_pypi_response("0.4.0")
+
+        assert "(0.4.0)" in check_for_update("0.3.2")
+        assert mock_urlopen.call_args.args[0].full_url == "https://pypi.org/pypi/claudex-swap/json"
+
     @patch("claude_swap.update_check.urllib.request.urlopen")
     def test_newer_version_available(self, mock_urlopen, tmp_path, monkeypatch):
         monkeypatch.setattr("claude_swap.update_check.CACHE_PATH", tmp_path / "cache.json")
@@ -151,7 +174,7 @@ class TestCheckForUpdate:
 
 
 class TestCheckForUpdatePrereleases:
-    """claude-swap ships every cycle as a pre-release first, so the version
+    """claudex-swap ships every cycle as a pre-release first, so the version
     cli.main hands to check_for_update is routinely something like 0.27.0b1."""
 
     @patch("claude_swap.update_check.urllib.request.urlopen")
@@ -212,11 +235,11 @@ class TestDetectInstallMethod:
         monkeypatch.delenv("PIPX_HOME", raising=False)
 
     def test_uv_tool_default_path(self, monkeypatch):
-        self._set_prefix(monkeypatch, "/home/me/.local/share/uv/tools/claude-swap")
+        self._set_prefix(monkeypatch, "/home/me/.local/share/uv/tools/claudex-swap")
         assert _detect_install_method() == "uv"
 
     def test_pipx_default_path(self, monkeypatch):
-        self._set_prefix(monkeypatch, "/home/me/.local/pipx/venvs/claude-swap")
+        self._set_prefix(monkeypatch, "/home/me/.local/pipx/venvs/claudex-swap")
         assert _detect_install_method() == "pipx"
 
     def test_non_adjacent_uv_tools_does_not_match(self, monkeypatch):
@@ -229,17 +252,17 @@ class TestDetectInstallMethod:
         assert _detect_install_method() is None
 
     def test_source_checkout_returns_none(self, monkeypatch):
-        self._set_prefix(monkeypatch, "/home/me/code/claude-swap/.venv")
+        self._set_prefix(monkeypatch, "/home/me/code/claudex-swap/.venv")
         assert _detect_install_method() is None
 
     def test_mixed_case_path_detected(self, monkeypatch):
         # Lowercasing should make matching case-insensitive (e.g. Windows).
-        self._set_prefix(monkeypatch, "/Home/Me/.local/share/UV/Tools/claude-swap")
+        self._set_prefix(monkeypatch, "/Home/Me/.local/share/UV/Tools/claudex-swap")
         assert _detect_install_method() == "uv"
 
     def test_uv_tool_dir_env_with_prefix_under_it(self, monkeypatch, tmp_path):
         custom_root = tmp_path / "uv-tools"
-        prefix = custom_root / "claude-swap"
+        prefix = custom_root / "claudex-swap"
         monkeypatch.setattr("claude_swap.update_check.sys.prefix", str(prefix))
         monkeypatch.setenv("UV_TOOL_DIR", str(custom_root))
         monkeypatch.delenv("PIPX_HOME", raising=False)
@@ -257,7 +280,7 @@ class TestDetectInstallMethod:
 
     def test_pipx_home_env_with_prefix_under_it(self, monkeypatch, tmp_path):
         custom_root = tmp_path / "pipx-home"
-        prefix = custom_root / "venvs" / "claude-swap"
+        prefix = custom_root / "venvs" / "claudex-swap"
         monkeypatch.setattr("claude_swap.update_check.sys.prefix", str(prefix))
         monkeypatch.setenv("PIPX_HOME", str(custom_root))
         monkeypatch.delenv("UV_TOOL_DIR", raising=False)
@@ -275,7 +298,7 @@ class TestCheckForUpdateMessage:
         monkeypatch.setattr("claude_swap.update_check.sys.prefix", str(tmp_path))
         monkeypatch.delenv("UV_EXCLUDE_NEWER", raising=False)
         monkeypatch.setattr("claude_swap.update_check._detect_install_method", lambda: "uv")
-        mock_run.return_value = _uv_pip_list([{"name": "claude-swap", "latest_version": "0.4.0"}])
+        mock_run.return_value = _uv_pip_list([{"name": "claudex-swap", "latest_version": "0.4.0"}])
 
         result = check_for_update("0.3.2")
 
@@ -296,7 +319,7 @@ class TestCheckForUpdateMessage:
         result = check_for_update("0.3.2")
 
         assert result is not None
-        assert "pipx upgrade claude-swap" in result
+        assert "pipx upgrade claudex-swap" in result
         assert "cswap upgrade" not in result
 
     @patch("claude_swap.update_check.urllib.request.urlopen")
@@ -335,7 +358,7 @@ class _UvInstall:
 
     @staticmethod
     def _write_receipt(
-        prefix, options: str = "", requirements: str = '{ name = "claude-swap" }'
+        prefix, options: str = "", requirements: str = '{ name = "claudex-swap" }'
     ) -> None:
         (prefix / "uv-receipt.toml").write_text(
             f"[tool]\nrequirements = [{requirements}]\n\n[tool.options]\n{options}\n"
@@ -531,10 +554,10 @@ class TestHeldBackReleaseNotice(_UvInstall):
         notice = held_back_release_notice("0.27.2")
 
         assert notice is not None
-        assert "claude-swap 0.28.0 is on PyPI" in notice
+        assert "claudex-swap 0.28.0 is on PyPI" in notice
         assert 'uv-receipt.toml: exclude-newer-span = "P14D"' in notice
-        assert 'To take it now:          uv tool upgrade claude-swap --exclude-newer "0 days"' in notice
-        assert "To restore the cooldown: uv tool upgrade claude-swap --exclude-newer P14D" in notice
+        assert 'To take it now:          uv tool upgrade claudex-swap --exclude-newer "0 days"' in notice
+        assert "To restore the cooldown: uv tool upgrade claudex-swap --exclude-newer P14D" in notice
         assert "uv tool install" not in notice
         assert "--exclude-newer" not in self._uv_command(mock_run)
 
@@ -574,7 +597,7 @@ class TestHeldBackReleaseNotice(_UvInstall):
 
         assert notice is not None
         assert "UV_EXCLUDE_NEWER=1 week" in notice
-        assert 'uv tool upgrade claude-swap --exclude-newer "0 days"' in notice
+        assert 'uv tool upgrade claudex-swap --exclude-newer "0 days"' in notice
         assert "overrides UV_EXCLUDE_NEWER" in notice
         assert "unset" not in notice
         assert "To restore the cooldown" not in notice
@@ -595,7 +618,7 @@ class TestHeldBackReleaseNotice(_UvInstall):
     def test_final_release_is_not_told_about_a_prerelease(self, mock_run, tmp_path):
         self._write_receipt(tmp_path, 'exclude-newer-span = "P14D"')
         mock_run.return_value = _uv_pip_list(
-            [{"name": "claude-swap", "latest_version": "0.28.0b1"}]
+            [{"name": "claudex-swap", "latest_version": "0.28.0b1"}]
         )
 
         assert held_back_release_notice("0.27.2") is None
@@ -618,12 +641,12 @@ class TestHeldBackReleaseNotice(_UvInstall):
 
         out = capsys.readouterr().out
         # The before -> after report is printed ahead of the held-back notice.
-        assert "claude-swap upgraded: 0.27.2 -> 0.28.0" in out
-        assert "claude-swap 0.28.0 is on PyPI" in out
+        assert "claudex-swap upgraded: 0.27.2 -> 0.28.0" in out
+        assert "claudex-swap 0.28.0 is on PyPI" in out
         assert out.index("upgraded:") < out.index("is on PyPI")
-        assert 'uv tool upgrade claude-swap --exclude-newer "0 days"' in out
+        assert 'uv tool upgrade claudex-swap --exclude-newer "0 days"' in out
         upgrade, listing = (c.args[0] for c in mock_run.call_args_list)
-        assert upgrade == ["uv", "tool", "upgrade", "claude-swap"]
+        assert upgrade == ["uv", "tool", "upgrade", "claudex-swap"]
         assert listing[:4] == ["uv", "pip", "list", "--outdated"]
 
     @patch("claude_swap.update_check.subprocess.run")
@@ -661,7 +684,7 @@ class TestHeldBackReleaseNotice(_UvInstall):
         assert run_self_upgrade("0.27.2") == 1
 
         out = capsys.readouterr().out
-        assert "uv tool upgrade claude-swap" in out
+        assert "uv tool upgrade claudex-swap" in out
         assert "is on PyPI" in out
         assert self._uv_command(mock_run)[:4] == ["uv", "pip", "list", "--outdated"]
 
@@ -676,7 +699,7 @@ class TestRunSelfUpgrade:
 
         assert run_self_upgrade() == 0
         mock_run.assert_called_once_with(
-            ["uv", "tool", "upgrade", "claude-swap"], check=False
+            ["uv", "tool", "upgrade", "claudex-swap"], check=False
         )
 
     @patch("claude_swap.update_check.subprocess.run")
@@ -687,7 +710,7 @@ class TestRunSelfUpgrade:
 
         assert run_self_upgrade() == 0
         mock_run.assert_called_once_with(
-            ["pipx", "upgrade", "claude-swap"], check=False
+            ["pipx", "upgrade", "claudex-swap"], check=False
         )
 
     @patch("claude_swap.update_check.subprocess.run")
@@ -705,9 +728,9 @@ class TestRunSelfUpgrade:
         assert run_self_upgrade() == 1
         mock_run.assert_not_called()
         err = capsys.readouterr().err
-        assert "uv tool upgrade claude-swap" in err
-        assert "pipx upgrade claude-swap" in err
-        assert "pip install --upgrade claude-swap" in err
+        assert "uv tool upgrade claudex-swap" in err
+        assert "pipx upgrade claudex-swap" in err
+        assert "pip install --upgrade claudex-swap" in err
 
     @patch(
         "claude_swap.update_check.subprocess.run", side_effect=FileNotFoundError
@@ -734,7 +757,7 @@ class TestRunSelfUpgradeReport:
             "claude_swap.update_check._installed_version_on_disk", return_value="0.28.0"
         ):
             assert run_self_upgrade("0.27.2") == 0
-        assert "claude-swap upgraded: 0.27.2 -> 0.28.0" in capsys.readouterr().out
+        assert "claudex-swap upgraded: 0.27.2 -> 0.28.0" in capsys.readouterr().out
 
     @patch("claude_swap.update_check.subprocess.run")
     @patch("claude_swap.update_check._detect_install_method", return_value="uv")
@@ -744,7 +767,7 @@ class TestRunSelfUpgradeReport:
             "claude_swap.update_check._installed_version_on_disk", return_value="0.27.2"
         ):
             assert run_self_upgrade("0.27.2") == 0
-        assert "claude-swap is still at 0.27.2" in capsys.readouterr().out
+        assert "claudex-swap is still at 0.27.2" in capsys.readouterr().out
 
     @patch("claude_swap.update_check.subprocess.run")
     @patch("claude_swap.update_check._detect_install_method", return_value="uv")
@@ -795,7 +818,7 @@ class TestRunSelfUpgradeWindows:
         assert run_self_upgrade() == 1
         mock_run.assert_not_called()
         out = capsys.readouterr().out
-        assert "uv tool upgrade claude-swap" in out
+        assert "uv tool upgrade claudex-swap" in out
 
     @patch("claude_swap.update_check.subprocess.run")
     @patch("claude_swap.update_check._detect_install_method", return_value="pipx")
@@ -803,7 +826,7 @@ class TestRunSelfUpgradeWindows:
         assert run_self_upgrade() == 1
         mock_run.assert_not_called()
         out = capsys.readouterr().out
-        assert "pipx upgrade claude-swap" in out
+        assert "pipx upgrade claudex-swap" in out
 
     @patch("claude_swap.update_check.subprocess.run")
     @patch("claude_swap.update_check._detect_install_method", return_value=None)
@@ -811,21 +834,60 @@ class TestRunSelfUpgradeWindows:
         assert run_self_upgrade() == 1
         mock_run.assert_not_called()
         err = capsys.readouterr().err
-        assert "uv tool upgrade claude-swap" in err
-        assert "pipx upgrade claude-swap" in err
-        assert "pip install --upgrade claude-swap" in err
+        assert "uv tool upgrade claudex-swap" in err
+        assert "pipx upgrade claudex-swap" in err
+        assert "pip install --upgrade claudex-swap" in err
 
 
 # --- build identity + the menu bar restart after an upgrade ------------------
 
 
-class _Dist:
-    def __init__(self, direct_url):
-        self._direct_url = direct_url
+class TestNotFromPyPI:
+    """uv and pipx upgrade a copy from GitHub or a file only from there, so
+    the hint and `cswap upgrade` name the command that moves it to PyPI."""
 
-    def read_text(self, name):
-        assert name == "direct_url.json"
-        return self._direct_url
+    SOURCES = [
+        {"url": "https://github.com/x/y.git", "vcs_info": {"vcs": "git", "commit_id": "3fec656"}},
+        {"url": "file:///tmp/claudex_swap-0.2.0-py3-none-any.whl", "archive_info": {}},
+    ]
+    COMMANDS = [
+        ("uv", "uv tool install --force claudex-swap"),
+        ("pipx", "pipx install --force claudex-swap"),
+    ]
+
+    @pytest.fixture(autouse=True, params=SOURCES, ids=["git", "wheel"])
+    def installed_from_elsewhere(self, request, monkeypatch):
+        dist = _Dist(json.dumps(request.param))
+        monkeypatch.setattr("importlib.metadata.distribution", lambda name: dist)
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+
+    @pytest.mark.parametrize("platform", ["linux", "win32"])
+    @pytest.mark.parametrize("method, command", COMMANDS)
+    def test_hint(self, method, command, platform, monkeypatch):
+        monkeypatch.setattr("claude_swap.update_check.sys.platform", platform)
+        monkeypatch.setattr("claude_swap.update_check._detect_install_method", lambda: method)
+        monkeypatch.setattr(
+            "claude_swap.update_check._latest_version", lambda *a: _Lookup("0.3.0", cache=True)
+        )
+        hint = check_for_update("0.2.0")
+        assert f"Run `{command}` to update" in hint
+        assert "cswap upgrade" not in hint
+
+    @pytest.mark.parametrize("platform", ["linux", "win32"])
+    @pytest.mark.parametrize("method, command", COMMANDS)
+    def test_upgrade_changes_nothing(self, method, command, platform, monkeypatch, capsys):
+        monkeypatch.setattr("claude_swap.update_check.sys.platform", platform)
+        monkeypatch.setattr("claude_swap.update_check._detect_install_method", lambda: method)
+        with patch("claude_swap.update_check.subprocess.run") as mock_run:
+            assert run_self_upgrade("0.2.0") == 1
+        mock_run.assert_not_called()
+        assert command in capsys.readouterr().out
+
+    def test_keeps_the_menu_bar(self, monkeypatch, capsys):
+        monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+        monkeypatch.setattr("claude_swap.update_check._detect_install_method", lambda: "uv")
+        assert run_self_upgrade("0.2.0") == 1
+        assert "uv tool install --force 'claudex-swap[menubar]'" in capsys.readouterr().out
 
 
 class TestInstallIdentity:
@@ -852,7 +914,7 @@ class TestInstallIdentity:
 
         from claude_swap import update_check
 
-        with patch("importlib.metadata.distribution", side_effect=PackageNotFoundError("claude-swap")):
+        with patch("importlib.metadata.distribution", side_effect=PackageNotFoundError("claudex-swap")):
             assert update_check.install_identity()["source"] is None
         assert update_check.describe_identity(None) == "unknown"
 
@@ -940,7 +1002,7 @@ class TestUpgradeRestartsARunningMenuBar:
             assert run_self_upgrade("0.27.2") == 0
         assert calls == [{"restart": True}]
         out = capsys.readouterr().out
-        assert "claude-swap upgraded: 0.27.2 -> 0.28.0" in out
+        assert "claudex-swap upgraded: 0.27.2 -> 0.28.0" in out
         assert "Menu bar restarted" in out
 
 
