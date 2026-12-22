@@ -31,10 +31,10 @@ pipx install claudex-swap
 From GitHub, with Git:
 
 ```bash
-uv tool install git+https://github.com/NamanJindal121/claudex-swap.git@v0.2.1
+uv tool install git+https://github.com/NamanJindal121/claudex-swap.git@v0.3.0
 ```
 
-Or download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/claudex-swap/releases/tag/v0.2.1). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./claudex_swap-0.2.1-py3-none-any.whl`.
+Or download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/claudex-swap/releases/tag/v0.3.0). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./claudex_swap-0.3.0-py3-none-any.whl`.
 
 </details>
 
