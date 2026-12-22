@@ -1,6 +1,6 @@
 [project]
 name = "claudex-swap"
-version = "0.2.0"
+version = "0.2.1"
 description = "Multi-account switcher for Claude Code and Codex CLI"
 readme = "README.md"
 requires-python = ">=3.12"
