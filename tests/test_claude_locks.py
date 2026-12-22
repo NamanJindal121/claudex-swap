@@ -521,6 +521,101 @@ class TestProperLockfile:
         assert len(finished) == 2  # both still get the lock, one at a time
         assert most == 1
 
+    def test_a_lock_handed_over_many_times_never_fails(self, lock_dir, monkeypatch):
+        """#17 with real directories: on Windows, some waiter always meets a
+        lock that is just being removed."""
+        monkeypatch.setattr(claude_locks, "_nap", lambda *_: time.sleep(0.0002))
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                for _ in range(100):
+                    with proper_lockfile(lock_dir, timeout=30.0):
+                        pass
+            except BaseException as e:  # surfaced by the assert below
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        assert errors == []
+
+    @pytest.mark.parametrize("call", ["mkdir", "stat"])
+    def test_windows_waits_while_a_released_lock_is_being_removed(
+        self, lock_dir, monkeypatch, call
+    ):
+        """#17: until Windows has removed the directory, it answers "access
+        denied" to creating or reading it. That is a lock about to be free."""
+        lock_dir.mkdir()
+        real, answers = getattr(os, call), []
+
+        def being_removed(path, *args, **kwargs):
+            if os.fspath(path) != os.fspath(lock_dir) or len(answers) == 3:
+                return real(path, *args, **kwargs)
+            answers.append(path)
+            if len(answers) == 3:
+                lock_dir.rmdir()
+            raise PermissionError(errno.EACCES, "Access is denied")
+
+        monkeypatch.setattr(claude_locks, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(claude_locks.os, call, being_removed)
+        with proper_lockfile(lock_dir, timeout=5.0):
+            assert lock_dir.is_dir()
+        assert len(answers) == 3
+
+    @pytest.mark.parametrize("call", ["mkdir", "stat"])
+    def test_windows_shows_the_denial_that_outlasts_the_timeout(
+        self, lock_dir, monkeypatch, call
+    ):
+        """A folder without write access is denied too, for good. Its error
+        names the folder; "Claude Code appears to be refreshing" would not."""
+        if call == "stat":
+            lock_dir.mkdir()
+        denied = PermissionError(errno.EACCES, "Access is denied")
+        clock, slept, budget = [0.0], [], 3.0
+        monkeypatch.setattr(claude_locks, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(claude_locks.os, call, _raising(getattr(os, call), lock_dir, denied))
+        monkeypatch.setattr(claude_locks.time, "monotonic", _advancing_clock(clock, budget))
+        monkeypatch.setattr(
+            claude_locks.time, "sleep", _thread_scoped_sleep(claude_locks, clock, slept, budget)
+        )
+        with pytest.raises(PermissionError) as raised:
+            with proper_lockfile(lock_dir, timeout=budget):
+                pass
+        assert raised.value is denied
+        _assert_backed_off(slept, budget)
+
+    def test_windows_names_a_lock_that_is_held_after_a_denial(self, lock_dir, monkeypatch):
+        """One denial, then someone else has the lock until the timeout."""
+        real, denials = os.mkdir, [PermissionError(errno.EACCES, "Access is denied")]
+
+        def mkdir(path, *args, **kwargs):
+            if os.fspath(path) == os.fspath(lock_dir) and denials:
+                real(path)
+                raise denials.pop()
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(claude_locks, "sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(claude_locks.os, "mkdir", mkdir)
+        _scripted_time(monkeypatch, 3.0)
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(lock_dir, timeout=3.0):
+                pass
+
+    @pytest.mark.parametrize("call", ["mkdir", "stat"])
+    def test_other_systems_show_a_denial_at_once(self, lock_dir, monkeypatch, call):
+        if call == "stat":
+            lock_dir.mkdir()
+        denied = PermissionError(errno.EACCES, "Permission denied")
+        monkeypatch.setattr(claude_locks, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(claude_locks.os, call, _raising(getattr(os, call), lock_dir, denied))
+        monkeypatch.setattr(claude_locks.time, "sleep", lambda s: pytest.fail("it waited"))
+        with pytest.raises(PermissionError):
+            with proper_lockfile(lock_dir, timeout=3.0):
+                pass
+
     def test_takeover_leaves_no_takeover_dir(self, lock_dir):
         lock_dir.mkdir()
         past = time.time() - 30
