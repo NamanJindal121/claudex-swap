@@ -1548,6 +1548,45 @@ class TestDashboard:
             app.codex_view["accounts"].remove(app.codex_row(work.uid))
             assert reason() == "in use, and the only account"
 
+    @pytest.mark.parametrize("menu", ["remove", "disable"])
+    async def test_open_menu_gains_accounts_that_load_later(self, tmp_path, menu):
+        from textual.widgets import ListView
+
+        _store, work, home = codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True), make_account(2)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            app.snapshot = app.codex_view = None
+            await menu_select(pilot, f"{menu}-menu")
+            entries = app.screen.query_one("#menu", ListView)
+            assert [item.action_id for item in entries.query("MenuItem")] == ["back"]
+            app.request_refresh()
+            await settle(pilot)
+            assert [item.action_id for item in entries.query("MenuItem")] == [
+                f"{menu}:1", f"{menu}:2", f"{menu}:codex:{work.uid}", f"{menu}:codex:{home.uid}", "back",
+            ]
+            assert entries.highlighted_child.action_id == "back"
+
+    async def test_refresh_while_a_menu_is_drawn_keeps_the_codex_accounts(self, tmp_path, monkeypatch):
+        from textual.widgets import ListView
+
+        codex_logins()
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            entries = app.screen.query_one("#menu", ListView)
+            extend = entries.extend
+
+            def refresh_lands(items):
+                drawing = extend(items)
+                app._apply_codex({**app.codex_view, "warning": "newer"})
+                return drawing
+
+            monkeypatch.setattr(entries, "extend", refresh_lands)
+            await menu_select(pilot, "remove-menu")
+            assert app.codex_view["warning"] == "newer"
+            assert len(entries.query("MenuItem")) == 4
+
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path

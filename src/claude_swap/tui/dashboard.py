@@ -83,8 +83,9 @@ class DashboardScreen(Screen):
 
     def __init__(self) -> None:
         super().__init__()
-        # Stack of (title, entries); depth 1 = root menu.
-        self._menu_stack: list[tuple[str, MenuEntries]] = []
+        # Stack of (title, what lists its entries); depth 1 = root menu.
+        self._menu_stack: list[tuple[str, Callable[[], MenuEntries]]] = []
+        self._menu_lock = asyncio.Lock()
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(id="accounts-panel")
@@ -94,7 +95,8 @@ class DashboardScreen(Screen):
 
     async def on_mount(self) -> None:
         self.query_one("#menu", ListView).focus()
-        await self._push_menu("menu", self._root_entries())
+        await self._push_menu("menu", self._root_entries)
+        self.watch(self.app, "snapshot", self._update_menu)
         self.watch(self.app, "switch_targets", self._update_menu)
         self.watch(self.app, "codex_view", self._update_menu)
 
@@ -102,8 +104,18 @@ class DashboardScreen(Screen):
         # Allowed while the accounts load, so nothing flickers for most people.
         return action != "open_switch" or self.app.switch_targets != frozenset()
 
-    def _update_menu(self) -> None:
-        """Fit the entries to the accounts loaded so far."""
+    async def _update_menu(self) -> None:
+        """Fit the menu to the accounts loaded so far, adding any it lacks."""
+        async with self._menu_lock:
+            menu = self.query_one("#menu", ListView)
+            drawn = {"heading", *(item.action_id for item in menu.query(MenuItem))}
+            _title, entries = self._menu_stack[-1]
+            if any(action_id not in drawn for _, action_id in entries()):
+                await self._draw_menu(keep=menu.highlighted_child)
+            else:
+                self._fit_entries()
+
+    def _fit_entries(self) -> None:
         menu = self.query_one("#menu", ListView)
         for item in menu.query(MenuItem):
             claude_only = item.action_id == "auto" and self.app.codex_listed
@@ -213,7 +225,7 @@ class DashboardScreen(Screen):
         entries.append(_BACK)
         return entries
 
-    async def _push_menu(self, title: str, entries: MenuEntries) -> None:
+    async def _push_menu(self, title: str, entries: Callable[[], MenuEntries]) -> None:
         self._menu_stack.append((title, entries))
         await self._render_menu()
 
@@ -223,7 +235,13 @@ class DashboardScreen(Screen):
             await self._render_menu()
 
     async def _render_menu(self) -> None:
-        _title, entries = self._menu_stack[-1]
+        async with self._menu_lock:
+            await self._draw_menu()
+
+    async def _draw_menu(self, keep: MenuItem | None = None) -> None:
+        """Draw the open menu. The cursor stays on ``keep``, or goes to the way
+        back if that entry changed, so Enter never acts on another account."""
+        entries = self._menu_stack[-1][1]()
         crumb = " › ".join(title for title, _ in self._menu_stack)
         self.query_one("#menu-title", Static).update(crumb)
         menu = self.query_one("#menu", ListView)
@@ -234,8 +252,12 @@ class DashboardScreen(Screen):
             else MenuItem(label, action_id, muted=(action_id == "back"))
             for label, action_id in entries
         )
-        menu.index = 0
-        self._update_menu()
+        if keep is None:
+            menu.index = 0
+        else:
+            kept = (keep.label, keep.action_id)
+            menu.index = entries.index(kept) if kept in entries else len(entries) - 1
+        self._fit_entries()
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         _show_heading(event)
@@ -261,9 +283,9 @@ class DashboardScreen(Screen):
         if action_id == "back":
             await self._pop_menu()
         elif action_id == "add-menu":
-            await self._push_menu("add account", self._add_entries())
+            await self._push_menu("add account", self._add_entries)
         elif action_id == "remove-menu":
-            await self._push_menu("remove account", self._account_entries("remove"))
+            await self._push_menu("remove account", partial(self._account_entries, "remove"))
         elif action_id.startswith("remove:codex:"):
             app.confirm_remove_codex(action_id.removeprefix("remove:codex:"))
         elif action_id.startswith("remove:"):
@@ -275,14 +297,14 @@ class DashboardScreen(Screen):
             )
             app.confirm_remove(number, email)
         elif action_id == "theme-menu":
-            await self._push_menu("theme", self._theme_entries())
+            await self._push_menu("theme", self._theme_entries)
         elif action_id.startswith("theme:"):
             name = action_id.split(":", 1)[1]
             app.apply_theme(name)
             app.notify(f"Theme: {name}")
             await self._pop_menu()
         elif action_id == "disable-menu":
-            await self._push_menu("disable / enable", self._disable_entries())
+            await self._push_menu("disable / enable", self._disable_entries)
         elif action_id.startswith("disable:codex:"):
             app.do_toggle_disabled_codex(action_id.removeprefix("disable:codex:"))
             await self._pop_menu()
