@@ -56,6 +56,8 @@ The tests never touch your real accounts: they run in a temporary home with a fa
 
 A bug fix should come with a test that fails without it. CI runs on Linux and Windows, and on macOS when a change touches the code only a Mac can test; if you could only try one of them, say so in the pull request and that is fine.
 
+If your change is visible on screen, retake the README's screenshots with `uv run python scripts/screenshots.py`. It runs on Linux and needs Chrome or Chromium; the accounts in the pictures are examples, never yours.
+
 There is no formatter or linter to run. Match the code around your change.
 
 ## Finding your way around
@@ -74,6 +76,28 @@ Using AI tools is welcome. What matters is that a person stands behind the chang
 ## What happens next
 
 Reviews can take me a while. I may ask for changes, or merge and tidy something up in a follow-up commit. Neither is a judgement of your work. If a pull request has been quiet for a while, a ping is welcome.
+
+## Merging, for maintainers
+
+Pull requests are squash-merged. Each one becomes a single commit on `main`, titled like `fix: wait for a lock that Windows is still removing (#22)`: a [Conventional Commit](https://www.conventionalcommits.org) with the pull request's number, and no list of the branch's commits.
+
+Start every branch from `main`, not from another open pull request. Once that one is squashed, a branch built on it conflicts with itself.
+
+### Changes from upstream
+
+claudex-swap builds on [realiti4/claude-swap](https://github.com/realiti4/claude-swap), which releases every few days. Take in its newest release about once a week, or earlier for an urgent fix:
+
+```bash
+git fetch origin
+git switch -c chore/upstream-v1.2.3 origin/main
+git fetch --no-tags https://github.com/realiti4/claude-swap refs/tags/v1.2.3
+git merge FETCH_HEAD
+```
+
+- **Merge that pull request with a merge commit.** It is the one exception. After a squash or a rebase, Git forgets which upstream changes are already here, and the next merge conflicts with them again.
+- **The macOS tests must run on it.** If they didn't start by themselves, start them: Actions → macOS → Run workflow, on that branch.
+- **Never push upstream's tags here.** Their versions would mix with ours. `--no-tags` keeps them out of your checkout too.
+- **Keep Codex code in `src/claude_swap/codex/`** where you can. The less we change in upstream's files, the fewer conflicts.
 
 ## Stuck?
 

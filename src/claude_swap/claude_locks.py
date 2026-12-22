@@ -35,6 +35,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -163,18 +164,28 @@ def proper_lockfile(
 
     Raises:
         ClaudeCodeLockTimeout: The lock stayed held past ``timeout``.
+        PermissionError: The directory can't be created or read. On Windows,
+            only once that has lasted past ``timeout``: it gives the same
+            answer while it is still removing a directory just released.
     """
     if timeout is None:
         timeout = DEFAULT_TIMEOUT_S
     lock_dir.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
+    denied: PermissionError | None = None
     while True:
         try:
             os.mkdir(lock_dir)
             break
         except FileExistsError:
             pass
+        except PermissionError as e:
+            if sys.platform != "win32":
+                raise
+            denied = e
         if time.monotonic() - start > timeout:
+            if denied is not None:
+                raise denied
             raise ClaudeCodeLockTimeout(
                 f"Could not acquire {lock_dir.name} — Claude Code appears "
                 "to be refreshing credentials. Retry in a few seconds."
@@ -187,6 +198,13 @@ def proper_lockfile(
             # arm can repeat for the whole budget.
             _nap(_DECLINE_BACKOFF_S, start, timeout)
             continue
+        except PermissionError as e:
+            if sys.platform != "win32":
+                raise
+            denied = e
+            _nap(_DECLINE_BACKOFF_S, start, timeout)
+            continue
+        denied = None
         if time.time() - held_mtime > staleness:
             # Dead holder per the protocol: remove and retake. Declining --
             # a peer retook it, or the corpse could not be removed -- must

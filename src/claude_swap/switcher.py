@@ -12,6 +12,7 @@ import shutil
 import threading
 import sys
 import time
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -244,6 +245,10 @@ ERROR_NOTES = {
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
+    ),
+    "login-unsaved": (
+        "its renewed login could not be saved — check the disk space, or "
+        "unlock the keychain"
     ),
     "live-login": (
         "the live login is this account's, so Claude Code renews it — "
@@ -583,18 +588,25 @@ def status_heading(number: str, identity: str, total: int) -> str:
 def fit_usage_layout(
     indent: int, blocks: list[tuple[UsageEntry, float | None]],
     threshold: float | None = None, weekly_threshold: float | None = None,
+    beside: Iterable[tuple[UsageEntry, float | None]] = (),
 ) -> BarLayout | None:
-    """Fit a single bar width across a provider's account rows."""
+    """Fit a single bar width across a provider's account rows, and across the
+    other provider's (``beside``) so that the bars of both line up. Where all of
+    them don't fit the window together, the provider's own rows decide alone."""
     from claude_swap import list_view
 
-    labels: list[str] = []
-    tails: list[int] = []
-    for entry, login_expires_at in blocks:
-        block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
-        labels.extend(block_labels)
-        tails.extend(block_tails)
-    layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
-    return layout if layout.fits else None
+    beside = list(beside)
+    for shown in ([*blocks, *beside], blocks) if beside else (blocks,):
+        labels: list[str] = []
+        tails: list[int] = []
+        for entry, login_expires_at in shown:
+            block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
+            labels.extend(block_labels)
+            tails.extend(block_tails)
+        layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
+        if layout.fits:
+            return layout
+    return None
 
 
 def _label_token_status(source: str, credentials: str) -> str | None:
@@ -643,6 +655,10 @@ class ClaudeAccountSwitcher:
         # prompt. Only the macOS Keychain migration reads it, to wait for the
         # permission window instead of timing out under it.
         self.interactive = interactive
+        # For a view that shows Codex accounts below: gives their usage rows,
+        # and keeps the Claude ones, so that the bars line up (_bar_layout).
+        self.blocks_beside: Callable[[], list[tuple[UsageEntry, float | None]]] = list
+        self.bar_blocks: list[tuple[UsageEntry, float | None]] = []
 
         # Migrate legacy ~/.claude-swap-backup to the new XDG path on Linux/WSL
         # before any logger or directory setup writes to the new location.
@@ -3012,6 +3028,15 @@ class ClaudeAccountSwitcher:
                         "deferring the refresh.", account_num, exc_info=True,
                     )
                     return oauth.RefreshOutcome(None, "stash-unreadable")
+                except Exception:
+                    # Only the write is left to fail: the scan answers an
+                    # unreadable manifest or entry with CredentialReadError.
+                    self._logger.warning(
+                        "Account %s's renewed login could not be saved again; "
+                        "keeping it for the next pass.",
+                        account_num, exc_info=True,
+                    )
+                    return oauth.RefreshOutcome(None, "login-unsaved")
                 if adopted_creds is not None:
                     current = adopted_creds
                 if not current:
@@ -3386,6 +3411,17 @@ class ClaudeAccountSwitcher:
                 "the next pass (`cswap unclaimed --purge` drops it by hand).",
                 account_num, entry_id, exc_info=True,
             )
+
+    def _delete_unsaved_logins(self, account_num: str) -> None:
+        """Delete the renewed logins an account leaves in the stash.
+
+        Only the consume gate records a ``consumedFp``. The other entries
+        with this slot's number hold a live login that belongs to someone
+        else (:meth:`_stash_live_credential`), so they stay.
+        """
+        for entry_id, meta in self._store._read_stash_manifest().items():
+            if meta.get("configSlot") == account_num and meta.get("consumedFp"):
+                self._retire_stash_entry(entry_id, account_num)
 
     def _adopt_stashed_successor(
         self, account_num: str, email: str, current: str
@@ -4982,6 +5018,7 @@ class ClaudeAccountSwitcher:
         if displace_slot:
             d_num, d_email, d_org = displace_slot
             self._delete_account_files(d_num, d_email)
+            self._delete_unsaved_logins(d_num)
             data = self._get_sequence_data()
             if int(d_num) in data["sequence"]:
                 data["sequence"].remove(int(d_num))
@@ -5217,6 +5254,7 @@ class ClaudeAccountSwitcher:
         if displace_slot:
             d_num, d_email, d_org = displace_slot
             self._delete_account_files(d_num, d_email)
+            self._delete_unsaved_logins(d_num)
             data = self._get_sequence_data()
             if int(d_num) in data["sequence"]:
                 data["sequence"].remove(int(d_num))
@@ -5696,6 +5734,7 @@ class ClaudeAccountSwitcher:
 
         # Remove backup files
         self._delete_account_files(account_num, email)
+        self._delete_unsaved_logins(account_num)
 
         # Update sequence.json
         del data["accounts"][account_num]
@@ -7916,17 +7955,19 @@ class ClaudeAccountSwitcher:
         login expiry). None, for the plain layout, when stdout is not a
         terminal (``list_view``) or when the widest row would not fit the
         window even with the shortest bar. The ticks mark the switch lines
-        poll planning uses."""
+        poll planning uses. Keeps ``blocks`` in ``bar_blocks`` and lines up
+        with ``blocks_beside``, for a view that shows Codex accounts too."""
         from claude_swap import printer
 
         if not printer.stdout_is_terminal():
             return None
+        self.bar_blocks = blocks
         try:
             threshold, weekly_threshold, _models = self._poll_policy_inputs()
         except Exception:
             self._logger.debug("Failed to read the switch lines", exc_info=True)
             threshold, weekly_threshold = None, None
-        return fit_usage_layout(indent, blocks, threshold, weekly_threshold)
+        return fit_usage_layout(indent, blocks, threshold, weekly_threshold, self.blocks_beside())
 
     def _active_account_usage(
         self,

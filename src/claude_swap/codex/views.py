@@ -17,6 +17,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
@@ -412,9 +413,16 @@ def card(row: dict) -> AccountSnapshot:
     )
 
 
+def bar_blocks(view: dict) -> list[tuple[UsageEntry, float | None]]:
+    """The accounts' usage as ``fit_usage_layout`` measures it."""
+    return [(card(row).usage, None) for row in view["accounts"]]
+
+
 @printer.codex_accent()
 def text(view: dict, *, status: bool = False, usable_first: bool = False,
-         token_status: bool = False) -> str:
+         token_status: bool = False, beside: Iterable = ()) -> str:
+    """The accounts for a person to read. ``beside`` is the usage of the Claude
+    accounts printed above them, for bars that line up."""
     from claude_swap.switcher import (
         _usable_in, _usage_entry_lines, account_heading, fit_usage_layout, status_heading,
     )
@@ -433,7 +441,7 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
     indent = 2 if status else 5
     layout = None
     if printer.stdout_is_terminal():
-        layout = fit_usage_layout(indent, [(acc.usage, None) for acc in cards])
+        layout = fit_usage_layout(indent, bar_blocks(view), beside=beside)
     mode = load_ui_settings(paths.get_backup_root()).org_tag
     emails = [acc.email for acc in cards]
     if not status:

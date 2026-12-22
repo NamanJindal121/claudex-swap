@@ -2622,22 +2622,30 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     payload: dict | None = None
     combined = (args.list or args.status) and provider is None and codex.configured()
     if combined:
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, wait
         from functools import partial
 
         codex_text = partial(codex_cli.text, status=args.status, usable_first=args.usable_first,
                              token_status=args.token_status)
-        # Do not make the Claude view wait for a Codex quota request.
+        # Do not make the Claude view wait for a Codex quota request, except
+        # for a moment to line up the bars.
         pool = ThreadPoolExecutor(max_workers=1)
         codex_view = pool.submit(codex_cli.snapshot, status=args.status, internal=not args.json,
                                  usable_first=args.usable_first)
         pool.shutdown(wait=False)
+
+        def codex_blocks() -> list:
+            done, _ = wait([codex_view], timeout=1)
+            return codex_cli.bar_blocks(codex_view.result()) if done and not codex_view.exception() else []
+
         if not args.json:
             print(bold_accent("Claude Code"))
     try:
         switcher = ClaudeAccountSwitcher(
             debug=args.debug, interactive=_person_at_terminal(args)
         )
+        if combined:
+            switcher.blocks_beside = codex_blocks
 
         # Check for root (unless in container) - POSIX only
         if sys.platform != "win32":
@@ -2782,7 +2790,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         if args.json and payload is not None:
             payload = {**payload, "codex": view}
         else:
-            print("\n" + codex_text(view))
+            print("\n" + codex_text(view, beside=switcher.bar_blocks))
     if args.json and payload is not None:
         print(json.dumps(payload, indent=2))
 

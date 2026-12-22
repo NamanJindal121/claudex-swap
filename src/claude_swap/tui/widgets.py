@@ -7,6 +7,7 @@ plain CLI draws its bars with too.
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable
 
@@ -227,10 +228,25 @@ def _policy_badges(acc: AccountSnapshot, gap: str) -> list[str]:
     return badges
 
 
+def usage_label_width(accounts: Iterable[AccountSnapshot]) -> int:
+    """The widest usage label on the cards of ``accounts``, so that their bars line up."""
+    now = time.time()
+    return max(
+        (
+            len(label)
+            for acc in accounts
+            if acc.usage.sentinel is None
+            for label, *_ in usage_rows(acc.usage.last_good, now, acc.usage.fetched_at)
+        ),
+        default=0,
+    )
+
+
 def account_card_text(
     acc: AccountSnapshot,
     width: int,
     *,
+    label_width: int = 0,
     threshold: float | None = None,
     weekly_threshold: float | None = None,
     now: float | None = None,
@@ -242,7 +258,9 @@ def account_card_text(
     tick is the switch line that row is judged against: ``threshold`` on the
     5h (and spend) rows, ``weekly_threshold`` — when set — on the 7d and
     per-model rows, which reset weekly. ``login`` is the form of the re-login
-    note that ends the header while the login is due (see ``LOGIN_FORMS``)."""
+    note that ends the header while the login is due (see ``LOGIN_FORMS``).
+    ``label_width`` is the label column the cards of one view share (see
+    ``usage_label_width``); a window too narrow for it keeps each card's own."""
     now = now if now is not None else time.time()
 
     text = Text()
@@ -297,7 +315,9 @@ def account_card_text(
         return text
 
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
-    label_width = max(len(label) for label, _pct, _suffix, _full in rows)
+    if width - 42 - label_width < BAR_MIN:
+        label_width = 0
+    label_width = max(label_width, *(len(label) for label, _pct, _suffix, _full in rows))
     bar_width = max(BAR_MIN, min(BAR_MAX, width - 42 - label_width))
     for label, pct, suffix, suffix_full in rows:
         # everything on a row except the suffix: indent, label, bar, " NNN%"
@@ -438,9 +458,14 @@ class AccountsPanel(Static):
         self.watch(self.app, "theme", lambda _t: self.refresh(layout=True))
 
     def render(self) -> Text:
+        view = self.app.codex_view if self._show_minis else None
+        codex_accounts = tuple(codex_views.card(row) for row in view["accounts"]) if view else ()
+        snap = self.app.snapshot
+        self._label_width = usage_label_width(
+            acc for acc in (*(snap.accounts if snap else ()), *codex_accounts) if acc.is_active
+        )
         claude = self._claude_panel()
-        view = self.app.codex_view
-        if not self._show_minis or not view:
+        if not view:
             return claude
         palette = Palette.from_theme(self.app.current_theme)
         result = Text.assemble(
@@ -453,10 +478,9 @@ class AccountsPanel(Static):
             result.append("\n" + view["warning"], style="dim")
         if notice := view.get("notice"):
             result.append("\n" + notice["text"], style=palette.sev_warn)
-        accounts = tuple(codex_views.card(row) for row in view["accounts"])
-        if accounts:
+        if codex_accounts:
             result.append("\n")
-            result.append(self._account_panel(accounts, codex=True))
+            result.append(self._account_panel(codex_accounts, codex=True))
         elif not view.get("error"):
             result.append("\nNo managed Codex accounts.", style="dim")
         return result
@@ -509,6 +533,7 @@ class AccountsPanel(Static):
                         acc, width, panel_width, threshold=None if codex else app.threshold_pct,
                         weekly_threshold=None if codex else app.weekly_threshold_pct, now=now,
                         palette=palette, show_tag=show_tag(acc),
+                        label_width=self._label_width,
                     )
                 )
             elif self._show_minis:
@@ -552,7 +577,7 @@ class AccountCard(Static):
             show_tag = self.app.tag_shown(acc)
         return fitted_card_text(
             acc, width, width, threshold=self._threshold,
-            palette=palette, show_tag=show_tag,
+            palette=palette, show_tag=show_tag, label_width=self.app.usage_label_width(),
         )
 
 

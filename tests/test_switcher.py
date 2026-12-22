@@ -13317,6 +13317,109 @@ class TestConsumeGate:
         )
 
 
+class TestUnsavedLogin:
+    """A renewed login whose save failed waits in the stash."""
+
+    EMAIL = "account2@example.com"
+    OLD = TestConsumeGate._OLD
+    NEW = TestConsumeGate._NEW
+
+    @pytest.fixture
+    def switcher(self, temp_home: Path, sample_sequence_data: dict) -> ClaudeAccountSwitcher:
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        s._write_account_credentials("2", self.EMAIL, self.OLD)
+        return s
+
+    def _stash(self, s, slot: str, **meta) -> str:
+        return s._store._write_unclaimed_credential(self.NEW, {"configSlot": slot, **meta})
+
+    def test_removing_the_account_deletes_it(self, switcher):
+        spent = oauth.credential_fingerprint(self.OLD)
+        gone = self._stash(switcher, "2", reason="consume-gate-persist-failed", consumedFp=spent)
+        other_slot = self._stash(switcher, "1", reason="consume-gate-persist-failed", consumedFp=spent)
+        not_its_login = self._stash(switcher, "2", reason="foreign-live-credential")
+
+        switcher.remove_account("2", assume_yes=True)
+
+        assert set(switcher.list_unclaimed_credentials()) == {other_slot, not_its_login}
+        assert not switcher._store._stash_entry_path(gone).exists()
+
+    def test_giving_its_slot_to_another_account_deletes_it(self, switcher, monkeypatch):
+        self._stash(
+            switcher, "2", reason="consume-gate-persist-failed",
+            consumedFp=oauth.credential_fingerprint(self.OLD),
+        )
+        monkeypatch.setattr("builtins.input", lambda *a: "y")
+
+        switcher.add_account_from_token("sk-ant-oat01-" + "x" * 80, slot=2, email="new@example.com")
+
+        assert switcher._get_sequence_data()["accounts"]["2"]["email"] == "new@example.com"
+        assert switcher.list_unclaimed_credentials() == {}
+
+    def _check(self, s) -> oauth.UsageOutcome:
+        def usage(access_token, **_kw):
+            if access_token != "sk-new":
+                raise _usage_refused()
+            return {"five_hour": {"utilization": 5}}
+
+        with patch("claude_swap.oauth.request_usage_data", side_effect=usage):
+            return oauth.try_fetch_usage_for_account(
+                "2", self.EMAIL, s._read_account_credentials("2", self.EMAIL),
+                is_active=False, refresh_via=s.consume_backup_grant,
+            )
+
+    @pytest.fixture
+    def disk(self, switcher, monkeypatch) -> set:
+        """What can't be written: the account's "backup", the "stash" or both."""
+        broken: set = set()
+
+        def guard(name, what):
+            real = getattr(switcher._store, name)
+
+            def write(*args):
+                if what in broken:
+                    raise OSError(28, "No space left on device")
+                return real(*args)
+
+            monkeypatch.setattr(switcher._store, name, write)
+
+        guard("_write_account_credentials", "backup")
+        guard("_write_unclaimed_credential", "stash")
+        return broken
+
+    def test_is_named_until_it_can_be_saved(self, switcher, disk):
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self.NEW, None),
+        ) as post:
+            disk.add("backup")
+            assert self._check(switcher).error is None  # read with the login just kept
+            assert self._check(switcher).error == "login-unsaved"
+            disk.clear()
+            assert self._check(switcher).error is None
+        post.assert_called_once()
+        assert switcher._read_account_credentials("2", self.EMAIL) == self.NEW
+        assert switcher.list_unclaimed_credentials() == {}
+
+    def test_is_named_when_it_could_not_even_be_kept(self, switcher, disk):
+        disk.update({"backup", "stash"})
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self.NEW, None),
+        ):
+            outcome = self._check(switcher)
+        assert (outcome.usage, outcome.error) == (None, "login-unsaved")
+
+    def test_has_its_own_words(self):
+        from claude_swap.autoswitch import _SYSTEMIC_MESSAGES
+        from claude_swap.switcher import ERROR_NOTES
+
+        assert "could not be saved" in ERROR_NOTES["login-unsaved"]
+        assert "could not be saved" in _SYSTEMIC_MESSAGES["login-unsaved"]
+
+
 class TestInactiveRefreshRoutesThroughGate:
     """M2: the collector's inactive-account refresh consumes via the gate,
     not via a direct POST of its own snapshot."""

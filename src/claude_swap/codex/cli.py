@@ -18,7 +18,7 @@ from claude_swap.settings import load_settings
 from . import CodexError, daemon
 from .choose import STRATEGIES, choose
 from .store import Store, needs_sign_in
-from .views import ACCOUNT_KEYS, REUSE_S, account_info, snapshot, text
+from .views import ACCOUNT_KEYS, REUSE_S, account_info, bar_blocks, snapshot, text
 
 
 def select_provider(argv: list[str]) -> tuple[str | None, list[str]]:

@@ -4,8 +4,10 @@ import base64
 import io
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.error
@@ -845,6 +847,111 @@ def test_combined_views_and_targeted_actions(store, monkeypatch, capsys):
     invoke(monkeypatch, "claude", "switch", "home")
     assert fake.switch_to.call_args_list == [original]
     assert Login.read(store.home).raw == api("test-only-2")
+
+
+def bars(text):
+    """Where each bar starts and how wide it is."""
+    return [(found.start(), len(found.group())) for line in text.splitlines()
+            if (found := re.search("[━╸─┃]{5,}", line))]
+
+
+@pytest.fixture
+def both(store, server, mock_claude_config, sample_sequence_data, monkeypatch, capsys):
+    """Runs ``cswap`` on a terminal with two Claude accounts and a Codex one, and
+    returns what it printed for each service. ``claude`` and ``codex`` name one more
+    weekly limit of the account in use."""
+    from claude_swap import printer
+    from claude_swap.switcher import ClaudeAccountSwitcher as Switcher
+
+    (store.home / "auth.json").write_bytes(chat())
+    store.add("work")
+    sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+    seeded = Switcher()
+    seeded._setup_directories()
+    seeded._write_json(seeded.sequence_file, sample_sequence_data)
+    login = json.dumps({"claudeAiOauth": {"accessToken": "test-only"}})
+    monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
+    monkeypatch.setattr(printer, "colors_enabled", lambda: False)
+    monkeypatch.setattr(cli, "load_update_settings", lambda _: Mock(check=False))
+    monkeypatch.setattr("claude_swap.switcher.get_running_instances", lambda: ([], []))
+    monkeypatch.setattr(Switcher, "_read_credentials", lambda *_: login)
+    monkeypatch.setattr(Switcher, "_read_account_credentials", lambda *_, **__: login)
+
+    def reading(limit=None, used=34.0):
+        resets_at = datetime.fromtimestamp(time.time() + 5 * 86400).astimezone().isoformat()
+        week = {"pct": 60.0, "resets_at": resets_at}
+        return views.UsageEntry(
+            last_good={"five_hour": {"pct": used, "resets_at": resets_at}, "seven_day": week,
+                       **({"scoped": [{"name": limit, **week}]} if limit else {})},
+            fetched_at=time.time(), age_s=0)
+
+    def run(command, claude=None, codex=None, columns=110):
+        monkeypatch.setattr(Switcher, "_collect_usage_entries",
+                            lambda *_, **__: {"1": reading(claude), "2": reading(used=12.0)})
+        monkeypatch.setattr(Switcher, "_active_account_usage", lambda *_: (reading(claude), None))
+        if codex:
+            server.usage_extra = {"additional_rate_limits": [{"limit_name": codex, "rate_limit": {
+                "primary_window": {"used_percent": 40, "limit_window_seconds": 604800}}}]}
+        monkeypatch.setenv("COLUMNS", str(columns))
+        capsys.readouterr()
+        invoke(monkeypatch, *command.split())
+        out = capsys.readouterr().out
+        assert [line for line in out.splitlines() if len(line) > columns] == []
+        return out.partition("\nCodex\n")[::2]
+
+    return run
+
+
+@pytest.mark.parametrize("command", ["list", "status"])
+@pytest.mark.parametrize("claude, codex", [("Fable", None), (None, "GPT-5.3 Spark")])
+def test_bars_of_both_services_line_up(both, command, claude, codex):
+    above, below = map(bars, both(command, claude, codex))
+    assert above and below and len({*above, *below}) == 1
+
+
+def test_one_service_alone_keeps_its_own_label_column(both):
+    alone, _ = both("list --provider claude", codex="GPT-5.3 Spark")
+    assert {start for start, _ in bars(alone)} == {len("     ├ 5h: ")}
+    codex, _ = both("codex list", claude="Fable and more words")
+    assert {start for start, _ in bars(codex)} == {len("     ├ GPT-5.3 Spark 7d: ")}
+
+
+def test_bars_line_up_only_where_both_fit(both):
+    """At 80 columns, Claude's long rows leave no room for Codex's long label."""
+    above, below = both("list", "Fable", "GPT-5.3 Spark", columns=80)
+    assert {start for start, _ in bars(above)} == {len("     ├ Fable: ")}
+    assert {start for start, _ in bars(below)} == {len("     ├ GPT-5.3 Spark 7d: ")}
+
+
+def test_claude_is_listed_without_waiting_for_a_slow_codex_check(both, server, monkeypatch):
+    """Codex answers once the Claude accounts are printed. Its bars still line up."""
+    import concurrent.futures
+
+    from claude_swap.switcher import ClaudeAccountSwitcher as Switcher
+
+    printed, waits, real = threading.Event(), [], Switcher.list_accounts
+
+    def no_answer_yet(futures, timeout):
+        waits.append(timeout)
+        return set(), set(futures)
+
+    def list_accounts(self, **kwargs):
+        real(self, **kwargs)
+        printed.set()
+
+    monkeypatch.setattr(concurrent.futures, "wait", no_answer_yet)
+    monkeypatch.setattr(Switcher, "list_accounts", list_accounts)
+    server.usage_during = lambda: printed.wait(30) or pytest.fail("Claude waited for Codex")
+    above, below = map(bars, both("list", "Fable"))
+    assert waits == [1]
+    assert above and below and len({*above, *below}) == 1
+
+
+def test_claude_is_listed_when_the_codex_view_breaks(both, monkeypatch, capsys):
+    monkeypatch.setattr("claude_swap.codex.cli.snapshot", Mock(side_effect=RuntimeError("broken")))
+    with pytest.raises(RuntimeError, match="broken"):
+        both("list", "Fable")
+    assert len(set(bars(capsys.readouterr().out))) == 1
 
 
 @pytest.mark.parametrize("verb", ["config", "auto", "alias", "run", "rc"])
