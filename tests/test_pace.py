@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 from claude_swap import pace
+from claude_swap.usage_rows import build_usage_rows, expected_marks
 
 NOW = 1_700_000_000.0  # a realistic epoch; keeps NOW-minus-several-weeks positive
                         # (datetime.fromtimestamp rejects negative timestamps on Windows)
@@ -167,3 +170,46 @@ class TestAheadVsWillLastRelationship:
         assert result is not None
         assert result.ahead is False
         assert pace.will_last_to_reset(result) is False
+
+
+class TestExpectedPct:
+    """The position of the mark on a usage bar."""
+
+    @pytest.mark.parametrize("period, left, expected", [
+        (pace.FIVE_HOUR_PERIOD_S, 2 * 3600, 60.0),
+        (pace.FIVE_HOUR_PERIOD_S, 5 * 3600 - 60, 100 / 300),  # also right after a reset
+        (WEEK, 3.5 * DAY, 50.0),
+        (WEEK, 7 * DAY - 3600, 100 / 168),
+    ])
+    def test_both_windows(self, period, left, expected):
+        found = pace.expected_pct(_window(10.0, NOW + left), fetched_at=NOW, period_s=period)
+        assert found == pytest.approx(expected)
+
+    def test_none_without_a_reset_time_or_for_another_length(self):
+        assert pace.expected_pct(_window(10.0, None), fetched_at=NOW) is None
+        assert pace.expected_pct(None, fetched_at=NOW) is None
+        month = _window(10.0, NOW + DAY) | {"seconds": 30 * 86400}
+        assert pace.expected_pct(month, fetched_at=NOW) is None
+        # A Codex limit for one model states its length.
+        short = _window(10.0, NOW + 3600) | {"seconds": 18000}
+        assert pace.expected_pct(short, fetched_at=NOW) == pytest.approx(80.0)
+
+    def test_rows_that_have_a_mark(self):
+        week = _window(10.0, NOW + 3.5 * DAY)
+        usage = {
+            "spend": {"pct": 10.0, "used": 1.0, "limit": 10.0, "resets_at": week["resets_at"]},
+            "five_hour": _window(10.0, NOW + 3600), "seven_day": week,
+            "other_windows": [week | {"name": "30d"}], "scoped": [week | {"name": "Fable"}],
+        }
+        assert expected_marks(usage, NOW) == {
+            "5h": pytest.approx(80.0), "7d": pytest.approx(50.0), "Fable": pytest.approx(50.0)}
+        # A window that has ended since has no figure, so no mark either.
+        assert all(row.expected is None for row in build_usage_rows(usage, NOW))
+
+    def test_an_old_reading_keeps_its_mark(self):
+        import time
+
+        read = time.time() - 3600
+        usage = {"five_hour": _window(40.0, read + 2 * 3600)}
+        (row,) = build_usage_rows(usage, read)
+        assert row.expected == pytest.approx(60.0, abs=0.1) and row.marker == ""

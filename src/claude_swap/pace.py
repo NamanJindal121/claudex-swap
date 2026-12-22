@@ -25,6 +25,8 @@ from datetime import datetime
 # Weekly windows reset on a fixed 7-day cadence.
 WEEKLY_PERIOD_S = 7 * 86400.0
 
+FIVE_HOUR_PERIOD_S = 5 * 3600.0
+
 # Suppress the marker for this long after a weekly reset. Right after reset,
 # elapsed is tiny so `expected_pct` is near zero and almost any usage reads as
 # "far ahead" — a false positive, not a genuine pace warning. A plain
@@ -115,6 +117,24 @@ def compute_pace(
         period_s=period_s,
         ahead=ahead,
     )
+
+
+def expected_pct(
+    window: dict | None, *, fetched_at: float | None, period_s: float = WEEKLY_PERIOD_S
+) -> float | None:
+    """Where usage would be if spread evenly until the reset: the mark on a usage bar.
+
+    Unlike the "ahead" warning it is only a position, so it applies to the 5h
+    window too and right after a reset. ``period_s`` is the window's length
+    unless it states its own ``seconds``. None for a length other than 5 hours
+    or 7 days, and where ``compute_pace`` has no answer.
+    """
+    if isinstance(window, dict):
+        period_s = window.get("seconds", period_s)
+    if period_s not in (FIVE_HOUR_PERIOD_S, WEEKLY_PERIOD_S):
+        return None
+    result = compute_pace(window, fetched_at=fetched_at, period_s=period_s, suppress_after_reset_s=0)
+    return result.expected_pct if result else None
 
 
 def projected_exhaustion_ts(pace: PaceResult, *, fetched_at: float) -> float | None:

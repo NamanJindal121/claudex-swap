@@ -1978,6 +1978,20 @@ class TestDashboard:
         assert CswapApp.ENABLE_COMMAND_PALETTE is False
 
 
+
+def test_card_bars_have_a_pace_mark():
+    from claude_swap.tui.widgets import account_card_text
+
+    now = time.time()
+    entry = make_entry(30.0, 60.0)
+    windows = {"five_hour": 3600 * 1.9, "seven_day": 86400 * 4.9}
+    for key, left in windows.items():
+        entry.last_good[key]["resets_at"] = datetime.fromtimestamp(now + left, timezone.utc).isoformat()
+    card = account_card_text(make_account(1, active=True, entry=entry), 100, threshold=90.0)
+    five, seven = (line.split()[1] for line in card.plain.splitlines()[1:3])
+    assert (five.index("┼"), seven.index("┿")) == (18, 8) and "┃" in five and "┃" in seven
+
+
 @pytest.mark.asyncio
 class TestBarsLineUp:
     """The bars of all cards on a page start in one column, whichever service
@@ -1986,7 +2000,7 @@ class TestBarsLineUp:
     LONG = "GPT-5.3 Spark"
 
     def _bars(self, *texts) -> list[tuple[int, int]]:
-        found = (re.search("[━╸─┃]{5,}", line) for text in texts for line in text.plain.splitlines())
+        found = (re.search("[━╸─┃┿┽┼]{5,}", line) for text in texts for line in text.plain.splitlines())
         return [(bar.start(), len(bar.group())) for bar in found if bar]
 
     async def _pages(self, tmp_path, monkeypatch, *, claude: str, codex: str | None, width: int):

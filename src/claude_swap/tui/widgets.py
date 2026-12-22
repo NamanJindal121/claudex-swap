@@ -19,7 +19,7 @@ from claude_swap import oauth, pace, subscription
 from claude_swap.codex import views as codex_views
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 from claude_swap.models import AccountSnapshot
-from claude_swap.usage_rows import quota_windows
+from claude_swap.usage_rows import expected_marks, quota_windows
 from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
@@ -38,11 +38,13 @@ def usage_bar(
     stale: bool = False,
     threshold: float | None = None,
     palette: Palette = Palette.DARK,
+    expected: float | None = None,
 ) -> Text:
     """One full bar line: ``5h ━━━━╸────┃──  47%  resets 2h 13m · 20:39``."""
     text = Text()
     text.append(f"{label} ", style=palette.muted)
-    text.append(bar_cells(pct, width, stale=stale, threshold=threshold, palette=palette))
+    text.append(bar_cells(
+        pct, width, stale=stale, threshold=threshold, palette=palette, expected=expected))
     if pct is None:
         text.append("  usage unknown", style=palette.muted)
     else:
@@ -321,6 +323,7 @@ def account_card_text(
         label_width = 0
     label_width = max(label_width, *(len(label) for label, _pct, _suffix, _full in rows))
     bar_width = max(BAR_MIN, min(BAR_MAX, width - 42 - label_width))
+    marks = expected_marks(acc.usage.last_good, acc.usage.fetched_at)
     for label, pct, suffix, suffix_full in rows:
         # everything on a row except the suffix: indent, label, bar, " NNN%"
         # (or "  usage unknown" on a row without a figure), gap
@@ -340,6 +343,7 @@ def account_card_text(
                 stale=stale,
                 threshold=row_line,
                 palette=palette,
+                expected=marks.get(label),
             )
         )
     return text

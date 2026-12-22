@@ -127,6 +127,8 @@ cswap list     # one-off snapshot
 cswap watch    # live view, stays open
 ```
 
+On each bar, the grey cross marks where usage would be if it were spread evenly until the reset: a bar that has passed it is being used up faster than that. The amber line is the [auto-switch](#automatic-switching) threshold.
+
 The list also shows extra limits an account has, how old the numbers are when a check fails, and which accounts need a new sign-in:
 
 <img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/cswap-list.png" width="760" alt="cswap list with an extra weekly limit for one model, an account last read 23 minutes ago because the check failed, and a Codex account that needs a new sign-in">
