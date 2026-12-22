@@ -866,7 +866,8 @@ def test_claude_namespace_dispatch(monkeypatch, verb):
     if verb == "rc":
         handler.assert_called_once_with(verb, args)
     else:
-        handler.assert_called_once_with(args)
+        extra = {"codex_too": False} if verb == "auto" else {}
+        handler.assert_called_once_with(args, **extra)
 
 
 @pytest.mark.parametrize("verb", ["tui", "watch"])

@@ -24,7 +24,7 @@ from textual.reactive import reactive
 from textual.worker import WorkerState
 
 from claude_swap import codex, printer
-from claude_swap.codex import daemon, views as codex_views
+from claude_swap.codex import auto, daemon, views as codex_views
 from claude_swap.codex.store import Store
 from claude_swap.exceptions import SwitchError
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
@@ -56,7 +56,10 @@ class CswapApp(App):
     # No command palette: actions live in the dashboard's nested menu, in
     # their own context — not in a global searchable list.
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS = [Binding("ctrl+t", "toggle_theme", "Theme")]
+    BINDINGS = [
+        Binding("n", "switch_codex_now", "Switch Codex now"),
+        Binding("ctrl+t", "toggle_theme", "Theme"),
+    ]
 
     POLL_INTERVAL_S = 3.0  # matches the old watch view's recapture cadence
     # Snapshot age stays hidden while polling is healthy (age never exceeds
@@ -161,13 +164,17 @@ class CswapApp(App):
         view = None
         if codex.configured():
             view = codex_views.snapshot(reuse_s=0 if full else codex_views.REUSE_S, internal=True)
+            view["notice"] = auto.notice()
         self.call_from_thread(self._apply_codex, view)
 
     def _apply_codex(self, view: dict | None) -> None:
         self._codex_refreshing = False
+        waited = self.waiting_codex_row
         self.codex_view = view
         self._codex_known = True
         self._update_switch_targets()
+        if (self.waiting_codex_row is None) != (waited is None):
+            self.refresh_bindings()
 
     @property
     def codex_listed(self) -> bool:
@@ -180,6 +187,15 @@ class CswapApp(App):
 
     def codex_row(self, uid: str) -> dict | None:
         return next((r for r in (self.codex_view or {}).get("accounts", []) if r["uid"] == uid), None)
+
+    @property
+    def waiting_codex_row(self) -> dict | None:
+        """The account an automatic Codex switch is waiting to use."""
+        notice = (self.codex_view or {}).get("notice") or {}
+        return self.codex_row(notice.get("to", ""))
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        return action != "switch_codex_now" or self.waiting_codex_row is not None
 
     def name_claude(self, text: str) -> str:
         """Say "Claude account" in ``text`` while Codex accounts are listed too."""
@@ -402,6 +418,27 @@ class CswapApp(App):
             return result
 
         self._start_action(f"Switch to Codex account {number}", activate)
+
+    def action_switch_codex_now(self) -> None:
+        row = self.waiting_codex_row
+        if row is None:
+            return
+        stops = self.codex_view["notice"].get("stops")
+
+        def switch():
+            auto.switch_now(row)
+            print(f"Codex now uses {row['label']}.")
+
+        self.push_screen(
+            ConfirmModal(
+                f"Switch Codex to {row['label']} without waiting?\n\n"
+                "This restarts Codex's server. Running replies get up to a minute to "
+                "finish, then are interrupted. Background commands stop"
+                + (":\n" + "\n".join(stops) if stops else "."),
+                title="Switch Codex now", yes_label="Switch",
+            ),
+            lambda confirmed: self._start_action("Switch Codex now", switch) if confirmed else None,
+        )
 
     def _start_on_account(self, label: str, acc: AccountSnapshot, action: Callable) -> None:
         """Run ``action`` on the account the user chose, not on whichever one has

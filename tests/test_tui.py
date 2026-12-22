@@ -1495,6 +1495,50 @@ class TestDashboard:
             assert login.read_bytes() == before
         assert fake.calls == []
 
+    async def test_waiting_codex_switch_is_shown_and_can_be_made_now(self, tmp_path, monkeypatch):
+        from textual.widgets import Static
+
+        from claude_swap.codex import daemon
+        from claude_swap.codex.auth import Login
+
+        store, work, home = codex_logins()
+        restarted = []
+        monkeypatch.setattr(daemon, "restart", restarted.append)
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+
+        def offered():
+            return "n" in app.screen.active_bindings
+
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("n")
+            assert not offered() and len(app.screen_stack) == 2
+            (store.root / "autoswitch-notice.json").write_text(json.dumps({
+                "text": "Waiting to switch to work: a reply is still running in ~/app (and 1 more).",
+                "until": time.time() + 60, "to": work.uid,
+                "stops": ["`npm run dev` is still running in ~/app", "`[ -f x ] && [/b]` is still running in ~/app"],
+            }))
+            app.request_refresh()
+            await settle(pilot)
+            assert offered()
+            assert "still running in ~/app (and 1 more)" in str(app.screen.query_one("#accounts-panel").render())
+            await pilot.press("w")
+            await settle(pilot)
+            assert "Waiting to switch to work" in str(app.screen.query_one("#codex-note", Static).render())
+            await pilot.press("n")
+            text = " ".join(str(w.render()) for w in app.screen.query(Static))
+            assert "`npm run dev` is still running" in text and "Background commands stop" in text
+            assert "`[ -f x ] && [/b]` is still running" in text
+            await pilot.press("n")
+            await settle(pilot)
+            assert not restarted and Login.read(store.home).uid == home.uid
+            await pilot.press("n", "y")
+            await settle(pilot)
+            assert restarted == [work.uid] == [Login.read(store.home).uid]
+            app.request_refresh()
+            await settle(pilot)
+            assert not offered() and not app.screen.query_one("#codex-note").display
+
     async def test_first_codex_login_is_added_from_the_menu(self, tmp_path, monkeypatch):
         from claude_swap.codex.store import Store
 

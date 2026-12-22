@@ -46,11 +46,31 @@ Both strategies count an account's main limits, not extra ones that cover a sing
 
 `list`, `status`, `alias`, the dashboard and `watch` show Claude first and Codex second once Codex is configured. Use `cswap claude list` or `cswap codex list` for one service. Both prefixes work with `status`, `alias`, `add`, `login`, `switch`, `remove`, `enable`, `disable` and `run`. Scripts can still use `--provider claude` or `--provider codex` with `list`, `status`, `alias`, `switch`, `remove`, `enable` and `disable`.
 
-Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard or `watch` press `s`, choose a Codex row and press Enter. `s` is offered only when there is another account to switch to. The dashboard's add, disable / enable and remove menus list both services. There, Codex accounts are added by signing in through a browser or from the current login; use `cswap codex login` for a device code, an API key, or a new sign-in to a saved account. The account in use can't be removed, and neither can one open in `cswap codex run`. Claude's auto-switch, menu bar, import/export, purge and directory mappings remain Claude-only.
+Use `cswap claude tui` or `cswap claude watch` to skip Codex usage checks. In the dashboard or `watch` press `s`, choose a Codex row and press Enter. `s` is offered only when there is another account to switch to. The dashboard's add, disable / enable and remove menus list both services. There, Codex accounts are added by signing in through a browser or from the current login; use `cswap codex login` for a device code, an API key, or a new sign-in to a saved account. The account in use can't be removed, and neither can one open in `cswap codex run`. The menu bar, import/export, purge and directory mappings remain Claude-only.
+
+## Auto-switching
+
+Off by default. When the login in use reaches a switch line, cswap can move to the account with the most left, once Codex is idle.
+
+```bash
+cswap config set codex.autoSwitch true   # cswap auto then covers Codex accounts too
+cswap codex auto                         # or run it for Codex only, whatever that setting says
+cswap codex auto --dry-run               # report, but never switch
+```
+
+`cswap codex auto` also takes `--once` and `--json`, with the exit codes of `cswap auto`. In `cswap auto --once`, the exit code is always Claude's.
+
+- **When it switches.** It uses `autoswitch.threshold`, `weeklyThreshold`, `intervalSeconds`, `cooldownSeconds` and `hysteresisPct`, as for Claude. The other `autoswitch` settings and `cswap threshold` don't apply to Codex. The target must be under its own lines, or have anything left if the login in use has nothing. Accounts that are disabled, need a new sign-in, use an API key or are open in `cswap codex run` are never picked. If the usage of the login in use is unknown, it stays.
+- **It waits for Codex.** Open sessions get the new login only when Codex's server restarts, which takes about 10 seconds and keeps conversations and drafts. Because a restart can cut off a reply and stops background commands, cswap waits until there are none, and says what it is waiting for: ``Waiting to switch to work: `npm run dev` is still running in ~/app``. The message includes the command that switches anyway, and the dashboard shows the same message under the Codex heading, where `n` switches now after a confirmation. If no server is running, it just switches.
+- **If it can't tell, it doesn't switch.** The questions it asks Codex's server are internal to Codex (checked with 0.179.0) and can change.
+- **A reply that fails on the limit doesn't resume by itself.** The switch follows, and then you send your message again.
+- **Not covered:** sessions started with `codex --no-daemon` or `cswap codex run` keep their account.
+
+Run it in your normal terminal: the restarted server, and the commands Codex runs, get their environment from there.
 
 ## Usage
 
-For registered ChatGPT logins, cswap reads the primary and secondary limits directly from the ChatGPT usage endpoint. The list, status, dashboard, watch and switch views use the same bars and reset countdowns as Claude. The filled part shows percent used, the track shows what remains, and the labels use the actual window lengths. If ChatGPT reports extra limits for an account, their windows are rows below those, labelled with the limit's name and the window length, like Claude's per-model limits. Codex has no automatic switch threshold, so its bars omit that tick. Narrow terminals and piped output use text rows instead. The dashboard reuses readings for up to a minute; press `f` to refresh. This is a best-effort internal interface, not a billing API. A missing window, offline service, expired token or API-key login does not mean zero usage. No usage request is made for API keys.
+For registered ChatGPT logins, cswap reads the primary and secondary limits directly from the ChatGPT usage endpoint. The list, status, dashboard, watch and switch views use the same bars and reset countdowns as Claude. The filled part shows percent used, the track shows what remains, and the labels use the actual window lengths. If ChatGPT reports extra limits for an account, their windows are rows below those, labelled with the limit's name and the window length, like Claude's per-model limits. Codex bars don't mark the auto-switch threshold. Narrow terminals and piped output use text rows instead. The dashboard reuses readings for up to a minute; press `f` to refresh. This is a best-effort internal interface, not a billing API. A missing window, offline service, expired token or API-key login does not mean zero usage. No usage request is made for API keys.
 
 When a check fails, the last numbers stay, as they do for Claude accounts. Once they are three minutes old they are headed by their age and the failure, for example `last read 6m ago (http-429)`. cswap then waits before it asks again, even if you press `f`: 30 seconds after the first failure, doubling up to 10 minutes, or longer if the server says so. Numbers belong to the account, not to its slot, so a reused slot starts empty.
 

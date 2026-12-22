@@ -1,6 +1,6 @@
 # Automatic switching: the exact rules
 
-Reference for `cswap auto`, and for the menu bar's auto-switch, which runs the same engine. Everyday use is in the [README](../README.md#automatic-switching).
+Reference for `cswap auto`, and for the menu bar's auto-switch, which runs the same engine. For Codex accounts, see [codex.md](codex.md#auto-switching). Everyday use is in the [README](../README.md#automatic-switching).
 
 ## Strategies
 

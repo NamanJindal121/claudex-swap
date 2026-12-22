@@ -5,11 +5,15 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import signal
 import subprocess
 import sys
+import time
 
+from claude_swap import paths
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted
+from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted, yellowed
+from claude_swap.settings import load_settings
 
 from . import CodexError, daemon
 from .choose import STRATEGIES, choose
@@ -95,10 +99,37 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     for name, help_text in (("disable", "skip in rotation"), ("enable", "include in rotation")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("account")
+    auto = commands.add_parser("auto", help="switch when the login in use nears a limit, once Codex is idle")
+    auto.add_argument("--once", action="store_true",
+                      help="check once and exit: 0 switched, 1 error, 2 nothing to do, 3 blocked or waiting")
+    auto.add_argument("--json", action="store_true", help="one JSON event per line")
+    auto.add_argument("--dry-run", action="store_true", help="report, but never switch")
     run = commands.add_parser("run", help="run an inactive login in an isolated Codex home")
     run.add_argument("account")
     run.add_argument("args", nargs=argparse.REMAINDER)
     return parser
+
+
+def show_event(event, as_json: bool) -> None:
+    """Print an auto-switch event. The names say Codex, as `cswap auto` can print Claude's too."""
+    if as_json:
+        print(json.dumps(event.to_json() | {"event": f"codex-{event.kind}"}), flush=True)
+        return
+    style = {"switch": accent, "error": yellowed, "waiting": yellowed, "notice": yellowed}.get(event.kind, dimmed)
+    print(f"{time.strftime('%H:%M:%S')}  {style(f'Codex: {event.human()}')}", flush=True)
+
+
+def _auto(args: argparse.Namespace) -> None:
+    from .auto import CodexAutoSwitch
+
+    engine = CodexAutoSwitch(load_settings(paths.get_backup_root()),
+                             lambda event: show_event(event, args.json), dry_run=args.dry_run)
+    if args.once:
+        sys.exit(engine.tick().value)
+    signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+    if not args.json:
+        print(dimmed("Codex auto-switch running. It switches only while Codex is idle. Ctrl-C to stop"))
+    engine.run()
 
 
 def _pick(strategy: str, as_json: bool) -> tuple[dict | None, dict]:
@@ -142,6 +173,9 @@ def main(argv: list[str], prog: str) -> None:
                 view, status=status, usable_first=usable_first, token_status=token_status))
             if view.get("error"):
                 sys.exit(1)
+            return
+        if verb == "auto":
+            _auto(args)
             return
         if getattr(args, "account", None) == "":
             parser.error("account must not be empty")

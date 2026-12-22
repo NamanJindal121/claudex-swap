@@ -49,7 +49,7 @@ cswap list
 - **Manage accounts:** `cswap claude login` and `cswap codex login` add separate logins. Use aliases to distinguish them.
 - **Switch explicitly:** `cswap claude switch work` or `cswap codex switch work`. Unqualified account changes still target Claude.
 - **Parallel sessions:** `cswap claude run work` or `cswap codex run work` launches one account in its own profile.
-- **Claude only:** [automatic switching](#automatic-switching) applies to Claude accounts, never Codex.
+- **Automatic switching:** [`cswap auto`](#automatic-switching) covers Claude accounts. Codex accounts can [join in](docs/codex.md#auto-switching), once you turn that on.
 
 ### Updating
 

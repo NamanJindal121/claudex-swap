@@ -1,4 +1,5 @@
-"""Choose the Codex account to switch to, by the rules of Claude's ``switch --strategy``.
+"""Choose the Codex account to switch to, by the rules of Claude's ``switch --strategy``
+and auto-switch.
 
 Works on the rows of ``views.snapshot(internal=True)`` and changes nothing.
 """
@@ -8,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from claude_swap import oauth
+from claude_swap.lines import BindingWindow, binding_window
+from claude_swap.settings import AutoSwitchSettings
 
 from .store import needs_sign_in, sign_in_again
 from .views import ALL_WINDOWS, limits, signed_out
@@ -82,3 +85,29 @@ def choose(rows: list[dict], strategy: str) -> Choice:
     if left <= 0:
         return Choice(None, "candidates-exhausted", f"All accounts are at their limits, {here}", skipped)
     return Choice(None, "already-best", f"No other account has more left, {here}", skipped)
+
+
+def binding(row: dict, settings: AutoSwitchSettings) -> BindingWindow | None:
+    """The main limit closest to its switch line, or None when usage is unknown."""
+    return binding_window(oauth.relevant_windows(limits(row), ALL_WINDOWS),
+                          settings.threshold, settings.weekly_threshold)
+
+
+def choose_auto(rows: list[dict], settings: AutoSwitchSettings) -> dict | None:
+    """Where to go from an active account that is over its switch line.
+
+    The target's login has just worked. It is under its own lines and better by
+    ``hysteresis_pct``, so the next check can't send it back. An active account
+    with nothing left goes to any account that still has some."""
+    current = next(row for row in rows if row["active"])
+    spent = headroom(current) <= 0
+    needed = binding(current, settings).line_headroom + settings.hysteresis_pct
+    best, most = None, 0.0
+    for row in rows:
+        window = binding(row, settings)
+        if row["active"] or _unusable(row) or row["usage"]["state"] != "ok" or not window:
+            continue
+        room = window.line_headroom
+        if room > most and (spent or not window.over and room >= needed):
+            best, most = row, room
+    return best

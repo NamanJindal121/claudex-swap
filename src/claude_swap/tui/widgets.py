@@ -451,6 +451,8 @@ class AccountsPanel(Static):
             result.append("\n" + view["error"], style="dim")
         if view.get("warning"):
             result.append("\n" + view["warning"], style="dim")
+        if notice := view.get("notice"):
+            result.append("\n" + notice["text"], style=palette.sev_warn)
         accounts = tuple(codex_views.card(row) for row in view["accounts"])
         if accounts:
             result.append("\n")

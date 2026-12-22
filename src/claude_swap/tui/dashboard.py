@@ -368,7 +368,8 @@ class AccountListScreen(Screen):
         view = self.app.codex_view or {}
         rows = view.get("accounts", [])
         note = self.query_one("#codex-note", Static)
-        message = view.get("error") or view.get("warning")
+        notice = view.get("notice") or {}
+        message = view.get("error") or view.get("warning") or notice.get("text")
         note.display = bool(message)
         if message:
             note.update(f"Codex: {message}")
