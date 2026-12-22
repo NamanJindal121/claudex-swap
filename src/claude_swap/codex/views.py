@@ -298,8 +298,21 @@ def mark_proxy(result: dict, answer: proxy.Answer, internal: bool) -> None:
                        "selectedOnlyOnProxy": there.selected is not None and selected is None}
     if internal:
         result["proxyNote"] = answer.note
-        result["proxyOnly"] = [{"id": a.id, "email": a.label, "active": a.id == there.selected}
-                               for a in there.accounts if a.id not in matched]
+        others = [a for a in there.accounts if a.id not in matched]
+        result["proxyOnly"] = [{"id": a.id, "email": _proxy_label(a, others), "active": a.id == there.selected,
+                                "identity": (a.email, a.workspace)} for a in others]
+
+
+def _proxy_label(account: proxy.ProxyAccount, others: list[proxy.ProxyAccount]) -> str:
+    """Distinguish unnumbered workspaces even when the first eight characters coincide."""
+    same = [a.workspace for a in others if a.id != account.id and a.label.casefold() == account.label.casefold()]
+    if not same:
+        return account.label
+    workspace = account.workspace
+    size = 8
+    while size < len(workspace) and any(other.startswith(workspace[:size]) for other in same):
+        size += 1
+    return f"{account.label} [{workspace[:size] or 'unknown'}]"
 
 
 def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) -> dict:
@@ -401,8 +414,10 @@ def proxy_name(store: Store, account: proxy.ProxyAccount) -> str:
 def proxy_text(store: Store, there: proxy.Accounts) -> str:
     """The proxy's accounts, under the numbers and names they have in cswap."""
     lines = [printer.bolded("Accounts on the proxy:")]
-    for account, own in zip(there.accounts, _own(store, there.accounts)):
-        name = account.label
+    rows = list(zip(there.accounts, _own(store, there.accounts)))
+    others = [account for account, own in rows if not own]
+    for account, own in rows:
+        name = account.label if own else _proxy_label(account, others)
         if own and own["alias"]:
             name = f"{printer.accent(own['alias'])} ({name})"
         line = f"  {own['number'] if own else '-'}: {name}"

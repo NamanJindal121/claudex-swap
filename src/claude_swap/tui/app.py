@@ -418,9 +418,13 @@ class CswapApp(App):
         def pick(there: proxy.Accounts) -> proxy.ProxyAccount:
             if row:
                 return proxy.login_for(there, row)
-            if account := next((a for a in there.accounts if a.id == only["id"]), None):
-                return account
-            raise CodexError("The proxy no longer has this account.")
+            account = next((a for a in there.accounts if a.id == only["id"]), None)
+            if not account or (account.email, account.workspace) != only["identity"]:
+                raise CodexError("The proxy account changed. Refresh and choose again.")
+            if any(a.id != account.id and a.label.casefold() == account.label.casefold()
+                   and a.workspace == account.workspace for a in there.accounts):
+                raise CodexError("Cannot tell these proxy logins apart. Check them on the proxy.")
+            return account
 
         def switch():
             remote = proxy.load(Store().root)
@@ -435,7 +439,7 @@ class CswapApp(App):
                 self.call_from_thread(self.notify, str(exc), severity="warning")
                 return
             self.call_from_thread(self._show_proxy, proxy.Answer("ok", there))
-            name = codex_views.proxy_name(Store(), there.current)
+            name = only["email"] if only else codex_views.proxy_name(Store(), there.current)
             print(f"The proxy {'now' if switched else 'already'} uses {name}.")
 
         if row or only:

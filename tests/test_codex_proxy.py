@@ -571,3 +571,38 @@ async def test_unconfirmed_switch_clears_the_mark_until_checked(set_up, tmp_path
         assert "didn't confirm" in toasts(app)[-1][0]
         assert not any("● proxy" in line for line in shown(app))
         assert set_up.selected == "a"
+
+
+@pytest.mark.asyncio
+async def test_proxy_only_workspaces_are_distinguishable_before_switching(store, set_up, tmp_path, monkeypatch, capsys):
+    set_up.add("x", "12345678-blue", "team@example.org")
+    set_up.add("y", "12345678-green", "team@example.org")
+    labels = ["team@example.org [12345678-b]", "team@example.org [12345678-g]"]
+    for text in (views.text(views.snapshot(internal=True)), run(monkeypatch, capsys)):
+        assert all(label in text for label in labels)
+    app = make_app(FakeSwitcher([], tmp_path))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await settle(pilot)
+        await pilot.press("s")
+        await settle(pilot)
+        assert all(label in line for label, line in zip(labels, shown(app)[-2:]))
+        await highlight(pilot, "proxy:y")
+        await pilot.press("p")
+        await settle(pilot)
+        assert set_up.selected == "y" and labels[1] in toasts(app)[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_indistinguishable_proxy_logins_cannot_be_selected(set_up, tmp_path):
+    for key in ("x", "y"):
+        set_up.add(key, None, "team@example.org")
+    app = make_app(FakeSwitcher([], tmp_path))
+    async with app.run_test(size=(100, 40)) as pilot:
+        await settle(pilot)
+        await pilot.press("s")
+        await settle(pilot)
+        await highlight(pilot, "proxy:x")
+        await pilot.press("p")
+        await settle(pilot)
+        assert set_up.selected == "b"
+        assert not any("select?" in path for path, _ in set_up.requests)

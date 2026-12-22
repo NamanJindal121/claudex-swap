@@ -67,7 +67,7 @@ cswap codex proxy work                                # switch the proxy; this c
 cswap codex proxy --off                               # forget the address and the key
 ```
 
-`cswap list`, the dashboard and `watch` then mark the account the proxy uses with `PROXY`, beside `ACTIVE` for this computer. An account that only the proxy has gets one line without bars. On the dashboard's switch page, and in `watch` after `s`, Enter switches this computer and `p` switches the proxy. For both, press `p`, wait for confirmation, then press Enter. If the proxy doesn't confirm the switch, check with `cswap codex proxy` before trying again: it may have switched even if its answer was lost.
+`cswap list`, the dashboard and `watch` then mark the account the proxy uses with `PROXY`, beside `ACTIVE` for this computer. An account that only the proxy has gets one line without bars. If several such accounts share an email, their workspace IDs appear in brackets. On the dashboard's switch page, and in `watch` after `s`, Enter switches this computer and `p` switches the proxy. For both, press `p`, wait for confirmation, then press Enter. If the proxy doesn't confirm the switch, check with `cswap codex proxy` before trying again: it may have switched even if its answer was lost.
 
 - **The proxy has its own logins.** cswap never copies one to or from it, because a refresh token works only once. Sign in to each account on the proxy too. An account counts as the same one if both the email and the ChatGPT account ID match.
 - **The usage bars already include the proxy.** The limits belong to the ChatGPT account, so what the proxy uses counts in the same numbers.
