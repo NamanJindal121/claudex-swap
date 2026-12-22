@@ -113,8 +113,8 @@ def sign_in_again(numbers: list) -> str:
 
 
 def _same_tokens(doc: dict, login: Login) -> bool:
-    new, old = doc["tokens"], json.loads(login.raw)["tokens"]
-    return all(new.get(name) == old.get(name) for name in ("access_token", "refresh_token"))
+    new, old = doc.get("tokens"), json.loads(login.raw)["tokens"]
+    return isinstance(new, dict) and all(new.get(name) == old.get(name) for name in ("access_token", "refresh_token"))
 
 
 class Store:
@@ -464,12 +464,14 @@ class Store:
 
     def _collect(self, uid: str) -> None:
         """Take the outgoing login out of the live file, and save it if Codex renewed
-        it. The caller holds the write locks of both homes."""
+        it. One that can't be used is dropped, and the saved login stays. The caller
+        holds the write locks of both homes."""
         doc, copy = self._copy()
         if copy:
             del copy["cswap"], doc["other_sessions"]
             saved, renewed = Login.read(self.profile(uid)), json.dumps(copy, indent=2)
-            changed = saved and saved.uid == uid and not _same_tokens(copy, saved)
+            changed = (saved and saved.uid == uid and not _same_tokens(copy, saved)
+                       and self._match(saved, renewed))
             if changed:
                 # Kept here first, so it is never only in memory.
                 self._note_renewal(saved, renewed=renewed)

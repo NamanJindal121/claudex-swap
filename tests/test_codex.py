@@ -264,16 +264,35 @@ def test_when_codex_renews_a_login(raw, due):
     assert Login.parse(raw).renewal_due is due
 
 
-def test_next_command_finishes_an_interrupted_wait(store, due, monkeypatch):
-    first, _ = due
+def stop_while_waiting(store, monkeypatch, change):
+    """Switch, but stop before the cleanup. ``change`` edits the copy left behind."""
     with monkeypatch.context() as patch:
-        # Stopped while waiting, and unable to clean up.
         patch.setattr(store, "_collect", Mock(side_effect=LockError))
         store.switch("2")
     live = store.home / "auth.json"
     doc = json.loads(live.read_bytes())
-    doc["other_sessions"][0]["tokens"]["refresh_token"] = "renewed"
+    change(doc["other_sessions"][0])
     live.write_text(json.dumps(doc))
+
+
+@pytest.mark.parametrize("change", [
+    lambda copy: copy.update(tokens=None), lambda copy: copy.pop("tokens"),
+    lambda copy: copy.update(tokens={}), lambda copy: copy.update(json.loads(chat("three"))),
+], ids=["null", "missing", "empty", "another account"])
+def test_unusable_copy_is_dropped(store, due, monkeypatch, change):
+    before = Login.read(store.home)
+    stop_while_waiting(store, monkeypatch, change)
+    with store.locked():
+        assert not store.journal.exists()
+    assert "other_sessions" not in json.loads((store.home / "auth.json").read_bytes())
+    assert Login.read(store.profile(due[0].uid)) == before
+    store.switch("1")
+    assert Login.read(store.home) == before
+
+
+def test_next_command_finishes_an_interrupted_wait(store, due, monkeypatch):
+    first, _ = due
+    stop_while_waiting(store, monkeypatch, lambda copy: copy["tokens"].update(refresh_token="renewed"))
     with store.locked():
         assert not store.journal.exists()
     assert b"renewed" in Login.read(store.profile(first.uid)).raw
