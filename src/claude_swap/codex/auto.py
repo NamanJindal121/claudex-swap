@@ -6,8 +6,8 @@ background commands. The engine therefore switches only when ``activity``
 reports neither, and not at all when it can't tell. It changes this computer's
 account only, and never contacts a proxy.
 
-It shares Claude's limits, cooldown, interval and event types, and never prints.
-The cooldown and an unfinished restart are kept in ``.cswap/autoswitch.json``.
+It shares Claude's settings, ranking rules (``rank``) and event types, and never
+prints. The last switch and an unfinished restart are kept in ``.cswap/autoswitch.json``.
 ``.cswap/autoswitch-notice.json`` holds what the dashboard shows.
 """
 
@@ -19,7 +19,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
@@ -35,10 +35,14 @@ from claude_swap.settings import AutoSwitchSettings, atomic_write_json
 
 from . import CodexError, codex_home, daemon
 from .activity import Activity, activity
-from .choose import ALL_WINDOWS, binding, choose_auto, headroom, limits
+from .choose import headroom
+from .rank import EAGER, binding, candidates, departure, line, rank, weekly_reset
 from .store import Store, _lock
-from .views import REUSE_S, availability, snapshot
+from .views import ALL_WINDOWS, REUSE_S, availability, limits, snapshot
 
+# While the active account is under its line, readings this old are enough to see
+# whether another one is worth a closer look.
+_ROUGH_REUSE_S = 600
 _ASK_AGAIN_S = 15  # how often a waiting switch checks whether Codex is idle
 _NOTICE_S = 600  # a notice outlives an engine that was killed by this much at most
 _RESTART_TRIES = 2
@@ -108,6 +112,7 @@ class CodexAutoSwitch:
         self.dry_run = dry_run
         self._emit = on_event
         self._stop = threading.Event()
+        self._woken = threading.Event()  # ends a pause: to stop, or to check again now
         self._waiting = False
         self._reset_ts: float | None = None
 
@@ -136,6 +141,14 @@ class CodexAutoSwitch:
 
     def stop(self) -> None:
         self._stop.set()
+        self._woken.set()
+
+    def wake(self) -> None:
+        """Check again now."""
+        self._woken.set()
+
+    def apply_threshold(self, threshold: float) -> None:
+        self.settings = replace(self.settings, threshold=threshold)
 
     def _tick(self) -> TickOutcome:
         store = Store()
@@ -149,42 +162,84 @@ class CodexAutoSwitch:
         if not self.dry_run and (outcome := self._finish_restart(store, active)):
             return outcome
 
-        window = binding(active, self.settings)
+        settings, state = self.settings, _read(self._state_path(store))
+        window = binding(active, settings)
         self._emit_poll(active)
-        if not window or not window.over:
+        eager = EAGER.get(settings.strategy)
+        if not window or not window.over and not eager:
             self._no_longer_waiting()
             if window:
-                reason = "below-threshold"
-                detail = f"{window.label} {pct_label(window.pct)}% < {pct_label(window.line)}%"
+                self._below(active)
             elif active["usage"]["state"] == "API key":
-                reason, detail = "active-api-key", "API-key accounts have no quota to watch"
+                self._emit(NoSwitchEvent(reason="active-api-key",
+                                         detail="API-key accounts have no quota to watch"))
             else:
-                reason, detail = "usage-unavailable", active["usage"]["state"]
-            self._emit(NoSwitchEvent(reason=reason, detail=detail))
+                usage = active["usage"]
+                why = ", ".join(filter(None, (usage["state"], usage.get("note"))))
+                # Not a sign that it is out of quota, and moving costs a restart.
+                self._emit(NoSwitchEvent(reason="active-usage-unknown",
+                                         detail=f"{why}; staying until its usage can be read"))
             return TickOutcome.NO_ACTION
-
-        rows = snapshot(internal=True, reuse_s=REUSE_S, ask_proxy=False)["accounts"]
-        if not any(row["active"] and row["uid"] == active["uid"] for row in rows):
-            self._emit(NoSwitchEvent(reason="account-changed"))
-            return TickOutcome.NO_ACTION
-        target = choose_auto(rows, self.settings)
-        if not target:
-            self._no_longer_waiting()
-            return self._nowhere_to_go(rows)
-        spent = headroom(active) <= 0
-        if not spent and self._in_cooldown(_read(self._state_path(store))):
+        trigger = eager if not window.over else "at-limit" if headroom(active) <= 0 else "proactive"
+        if trigger != "at-limit" and self._in_cooldown(state):
             self._emit(NoSwitchEvent(reason="cooldown"))
             return TickOutcome.NO_ACTION
-        return self._switch(store, active, target, "at-limit" if spent else "proactive")
 
-    def _nowhere_to_go(self, rows: list[dict]) -> TickOutcome:
-        known = [a for row in rows if not row["disabled"] and (a := availability(row)).state != "unknown"]
-        if any(a.state == "usable" for a in known):
-            self._emit(NoSwitchEvent(reason="no-better-account", detail="no other account has enough left"))
-        else:
-            resets = [(a.resets_ts, a.resets_at) for a in known if a.resets_ts]
-            self._reset_ts, resets_at = min(resets, default=(None, None))
-            self._emit(AllExhaustedEvent(earliest_reset_at=resets_at))
+        found = []
+        for reuse_s in (_ROUGH_REUSE_S, REUSE_S) if trigger == eager else (REUSE_S,):
+            rows = snapshot(internal=True, reuse_s=reuse_s, ask_proxy=False)["accounts"]
+            now_active = next((row for row in rows if row["active"]), None)
+            if not now_active or now_active["uid"] != active["uid"]:
+                self._emit(NoSwitchEvent(reason="account-changed"))
+                return TickOutcome.NO_ACTION
+            if not binding(now_active, settings):
+                self._emit(NoSwitchEvent(reason="active-usage-unknown"))
+                return TickOutcome.NO_ACTION
+            active, found = now_active, rank(rows, settings, trigger, state)
+            if not found:
+                self._no_longer_waiting()
+                return self._nowhere_to_go(rows, active, trigger)
+        return self._switch(store, active, found[0], trigger)
+
+    def _below(self, active: dict) -> TickOutcome:
+        window = binding(active, self.settings)
+        self._emit(NoSwitchEvent(
+            reason="below-threshold",
+            detail=f"{window.label} {pct_label(window.pct)}% < {pct_label(window.line)}%"))
+        return TickOutcome.NO_ACTION
+
+    def _nowhere_to_go(self, rows: list[dict], active: dict, trigger: str) -> TickOutcome:
+        """Say why no account qualifies, with the reasons of Claude's engine."""
+        def stay(reason: str, detail: str, outcome: TickOutcome) -> TickOutcome:
+            self._emit(NoSwitchEvent(reason=reason, detail=detail))
+            return outcome
+
+        others = candidates(rows)
+        if not others:
+            if trigger in EAGER.values():
+                return self._below(active)
+            return stay("no-candidates", "no other account to switch to", TickOutcome.BLOCKED)
+        if self.settings.strategy == "priority-consume-first":
+            if trigger == "priority":
+                return stay("already-consuming-priority", "no usable account has higher priority or an earlier "
+                            "weekly reset in this tier", TickOutcome.NO_ACTION)
+            return stay("no-qualifying-candidate", "no other account is below every switch line with readable "
+                        "usage; waiting for recovery", TickOutcome.BLOCKED)
+        left = [headroom(row) for row in others]
+        if all(room is None for room in left):
+            return stay("no-comparison", "no other account has readable usage", TickOutcome.BLOCKED)
+        if trigger == "consume-first":
+            if weekly_reset(active) is None:
+                return stay("reset-unknown", "the active account's weekly reset time is unknown; "
+                            "consume-first is idle until it is reported", TickOutcome.NO_ACTION)
+            return stay("already-consuming-soonest", "no sooner-resetting account with room to spare",
+                        TickOutcome.NO_ACTION)
+        if any(room is None or room > 0 for room in left):
+            return stay("no-qualifying-candidate", "no other account is enough better than the active one, "
+                        "or usage is unreadable", TickOutcome.BLOCKED)
+        resets = [(a.resets_ts, a.resets_at) for a in map(availability, [active, *others]) if a.resets_ts]
+        self._reset_ts, resets_at = min(resets, default=(None, None))
+        self._emit(AllExhaustedEvent(earliest_reset_at=resets_at))
         return TickOutcome.BLOCKED
 
     def _switch(self, store: Store, active: dict, target: dict, trigger: str) -> TickOutcome:
@@ -201,9 +256,13 @@ class CodexAutoSwitch:
             if trigger != "at-limit" and self._in_cooldown(before):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
+            if self._stop.is_set():  # while Codex answered
+                return TickOutcome.NO_ACTION
             # Saved before the switch, so that the next run can finish a restart this one couldn't.
-            atomic_write_json(path, {"schemaVersion": 1, "lastSwitchAt": time.time(),
-                                     "restart": {"uid": target["uid"], "tries": 0}})
+            atomic_write_json(path, {
+                "schemaVersion": 1, "lastSwitchAt": time.time(), "lastSwitchFrom": active["uid"],
+                "lastSwitchTo": target["uid"], "leftTrigger": trigger, **departure(active, self.settings),
+                "restart": {"uid": target["uid"], "tries": 0}})
             try:
                 store.switch(target["number"], expected=target["uid"])
             except BaseException:
@@ -269,7 +328,7 @@ class CodexAutoSwitch:
         number, settings = active["number"], self.settings
         windows = {label: pct for label, pct, _ in oauth.relevant_windows(limits(active), ALL_WINDOWS)}
         self._emit(PollEvent(
-            active=_ref(active), headroom={number: headroom(active)}, threshold=settings.threshold,
+            active=_ref(active), headroom={number: headroom(active)}, threshold=line(active, settings),
             weekly_threshold=settings.weekly_threshold, windows={number: windows} if windows else {},
             fetch_errors={} if windows else {number: active["usage"]["state"]},
         ))
@@ -311,12 +370,14 @@ class CodexAutoSwitch:
             self._emit(SleepEvent(seconds=delay, until=until.replace("+00:00", "Z")))
         end = time.monotonic() + delay
         while self._waiting and (left := end - time.monotonic()) > 0:
-            if self._stop.wait(min(left, _ASK_AGAIN_S)):
-                return
+            if self._woken.wait(min(left, _ASK_AGAIN_S)):
+                break
             try:
                 work = activity()
             except CodexError:
                 continue
             if not work or not work.running:
                 return
-        self._stop.wait(max(0, end - time.monotonic()))
+        self._woken.wait(max(0, end - time.monotonic()))
+        if not self._stop.is_set():
+            self._woken.clear()

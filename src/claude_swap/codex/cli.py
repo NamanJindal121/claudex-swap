@@ -14,7 +14,7 @@ import warnings
 from claude_swap import paths
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.printer import accent, bolded, codex_accent, dimmed, muted, yellowed
-from claude_swap.settings import load_settings
+from claude_swap.settings import AUTOSWITCH_STRATEGIES, load_settings, merged_with_cli
 
 from . import CodexError, daemon, proxy
 from .choose import STRATEGIES, choose
@@ -113,6 +113,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
                       help="check once and exit: 0 switched, 1 error, 2 nothing to do, 3 blocked or waiting")
     auto.add_argument("--json", action="store_true", help="one JSON event per line")
     auto.add_argument("--dry-run", action="store_true", help="report, but never switch")
+    auto.add_argument("--strategy", choices=AUTOSWITCH_STRATEGIES, help="which account to use; see `cswap auto --help`")
+    auto.add_argument("--threshold", type=float, metavar="PCT", help="switch line for the 5h window, or for all")
+    auto.add_argument("--weekly-threshold", type=float, metavar="PCT", help="separate switch line for the weekly windows")
+    auto.add_argument("--interval", type=float, metavar="SECONDS", help="time between checks")
+    auto.add_argument("--cooldown", type=float, metavar="SECONDS", help="minimum time between switches")
     remote = commands.add_parser("proxy", help="show or switch the account a CLIProxyAPI proxy uses")
     remote.add_argument("account", nargs="?", help="switch the proxy to this slot, email or alias")
     remote.add_argument("--setup", metavar="ADDRESS",
@@ -155,7 +160,7 @@ def show_event(event, as_json: bool) -> None:
 def _auto(args: argparse.Namespace) -> None:
     from .auto import CodexAutoSwitch
 
-    engine = CodexAutoSwitch(load_settings(paths.get_backup_root()),
+    engine = CodexAutoSwitch(merged_with_cli(load_settings(paths.get_backup_root()), args),
                              lambda event: show_event(event, args.json), dry_run=args.dry_run)
     if args.once:
         sys.exit(engine.tick().value)
