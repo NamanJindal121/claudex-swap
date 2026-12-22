@@ -24,7 +24,7 @@ from claude_swap.usage_store import UsageEntry
 
 from . import daemon
 from .auth import Login, check_storage
-from .refresh import DeadLogin
+from .refresh import DeadLogin, Unsaved
 from .store import Account, Store
 
 
@@ -86,6 +86,8 @@ def _usage(login: Login) -> dict:
         renewed = Store().renew(login)
     except DeadLogin:
         return {"state": "sign in again"}
+    except Unsaved as exc:
+        return {"state": "renewed login not saved", "note": exc.note}
     except (ClaudeSwitchError, OSError):
         renewed = None  # in use or locked; its owner renews it
     return fetch_usage(renewed) if renewed else reading

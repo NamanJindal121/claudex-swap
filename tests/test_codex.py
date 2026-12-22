@@ -19,6 +19,7 @@ from claude_swap.codex import CodexError, refresh, views
 from claude_swap.codex.auth import Login
 from claude_swap.codex.store import Store
 from claude_swap.exceptions import ClaudeSwitchError, LockError
+from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
 
 
@@ -276,7 +277,7 @@ def test_expired_and_api_credentials_are_not_sent(store, monkeypatch):
 @pytest.fixture
 def server(monkeypatch):
     """Grants each refresh token once and answers usage for any login it issued."""
-    seen = types.SimpleNamespace(grants=[], error=None, during=lambda: None)
+    seen = types.SimpleNamespace(grants=[], error=None, during=lambda: None, reply={})
 
     def grant(request, timeout):
         assert request.full_url == "https://auth.openai.com/oauth/token"
@@ -290,7 +291,7 @@ def server(monkeypatch):
         return io.BytesIO(json.dumps({
             "access_token": jwt(exp=int(time.time()) + 900),
             "refresh_token": body["refresh_token"] + "-next",
-        }).encode())
+        } | seen.reply).encode())
 
     def usage(request, timeout):
         return io.BytesIO(json.dumps({"rate_limit": {
@@ -377,6 +378,123 @@ def test_failed_renewal_keeps_the_login(store, pair, server, monkeypatch, error,
     idle.write_bytes(chat("two", refresh="signed-in-again", expires=0))
     server.error = None
     assert states() == ["ok", "ok"]
+
+
+@pytest.fixture
+def unsaved(store, pair, server, monkeypatch):
+    """The second account's login was renewed, but its auth.json can't be replaced."""
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    write = atomic_write_bytes
+
+    def refuse(path, *args, **kwargs):
+        if Path(path) == profile / "auth.json":
+            raise PermissionError
+        write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("claude_swap.codex.store.atomic_write_bytes", refuse)
+        before = (profile / "auth.json").read_bytes()
+        for _ in range(2):
+            view = views.snapshot(internal=True)
+            assert view["accounts"][1]["usage"] == {
+                "state": "renewed login not saved", "note": "cswap will try again"}
+            assert "renewed login not saved, cswap will try again" in views.text(view)
+        assert (profile / "auth.json").read_bytes() == before
+        with pytest.raises(CodexError, match="not saved"):
+            store.switch("office")
+    kept = profile / "renewal.json"
+    assert "idle-next" in kept.read_text() and server.grants == ["idle"]
+    if os.name != "nt":
+        assert kept.stat().st_mode & 0o777 == 0o600
+    return profile
+
+
+def refresh_token(home):
+    return json.loads((home / "auth.json").read_bytes())["tokens"]["refresh_token"]
+
+
+@pytest.mark.parametrize("by", ["check", "switch", "run"])
+def test_unsaved_renewal_is_finished_by_the_next_use(store, unsaved, server, monkeypatch, by):
+    home = unsaved
+    if by == "check":
+        assert states() == ["ok", "ok"]
+    elif by == "switch":
+        store.switch("office")
+        home = store.home
+    else:
+        monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            store.run("office", [])
+    assert refresh_token(home) == "idle-next" and server.grants == ["idle"]
+    assert "idle-next" not in (unsaved / "renewal.json").read_text()
+
+
+def test_unsaved_renewal_never_replaces_a_newer_login(store, unsaved, server, monkeypatch):
+    (unsaved / "auth.json").write_bytes(chat("two", refresh="newer"))
+    assert states() == ["ok", "ok"]
+    assert refresh_token(unsaved) == "newer"
+    signin(monkeypatch, store, chat("two", refresh="signed-in-again"), target="office")
+    assert refresh_token(unsaved) == "signed-in-again"
+    assert not (unsaved / "renewal.json").exists()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_remove_deletes_an_unsaved_renewal(store, unsaved, monkeypatch, interrupted):
+    if interrupted:
+        with monkeypatch.context() as patch:
+            patch.setattr(Store, "_save", Mock(side_effect=KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                store.edit("office", "remove")
+        (unsaved / "renewal.json").write_text("{}")  # as if stopped a step earlier
+        with Store().locked():
+            pass
+    else:
+        store.edit("office", "remove")
+    assert not (unsaved / "auth.json").exists() and not (unsaved / "renewal.json").exists()
+
+
+@pytest.mark.parametrize("reply", [
+    {"id_token": jwt(sub="someone-else", email="other@example.test")},
+    {"access_token": "not\na token"},
+])
+def test_renewed_login_that_does_not_match_is_kept_aside(store, pair, server, monkeypatch, reply):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(expired := chat("two", refresh="idle", expires=0))
+    server.reply = reply
+    for _ in range(2):
+        assert views.snapshot()["accounts"][1]["usage"] == {
+            "state": "renewed login not saved",
+            "note": "it doesn't match this account, sign in again"}
+    with pytest.raises(CodexError, match="doesn't match this account"):
+        store.switch("office")
+    assert server.grants == ["idle"] and (profile / "auth.json").read_bytes() == expired
+    assert "idle-next" in (profile / "renewal.json").read_text()
+    signin(monkeypatch, store, chat("two"), target="office")
+    assert states() == ["ok", "ok"]
+
+
+def test_renewal_survives_when_only_the_copy_fails(store, pair, server, monkeypatch):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    note = Store._note_renewal
+
+    def fail_to_keep(self, login, **outcome):
+        if "renewed" in outcome:
+            raise OSError
+        note(self, login, **outcome)
+
+    monkeypatch.setattr(Store, "_note_renewal", fail_to_keep)
+    assert states() == ["ok", "ok"]
+    assert refresh_token(profile) == "idle-next"
+
+
+def test_renewal_reply_without_an_access_token_still_saves_the_rest(store, pair, server):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    server.reply = {"access_token": None}
+    assert states() == ["ok", "login expired"]
+    assert refresh_token(profile) == "idle-next"
 
 
 @pytest.mark.parametrize("case", ["running", "other issuer", "override"])
