@@ -12,8 +12,9 @@ from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.printer import accent, bolded, dimmed, muted
 
 from . import CodexError, daemon
+from .choose import STRATEGIES, choose
 from .store import Store
-from .views import account_info, snapshot, text
+from .views import ACCOUNT_KEYS, REUSE_S, account_info, snapshot, text
 
 
 def select_provider(argv: list[str]) -> tuple[str | None, list[str]]:
@@ -71,6 +72,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         if name == "switch":
             command.add_argument("account", nargs="?")
             command.add_argument(
+                "--strategy", choices=STRATEGIES,
+                help="best: the account with the most quota left; next-available: "
+                     "rotate, skipping accounts at a limit",
+            )
+            command.add_argument(
                 "--restart-daemon", action="store_true",
                 help="restart a running Codex server (may interrupt active sessions)",
             )
@@ -93,6 +99,28 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     run.add_argument("account")
     run.add_argument("args", nargs=argparse.REMAINDER)
     return parser
+
+
+def _pick(strategy: str, as_json: bool) -> tuple[dict | None, dict]:
+    """The account ``strategy`` picks and what to add to the JSON result. With
+    no account to switch to, says why."""
+    view = snapshot(internal=True)
+    if view.get("error"):
+        raise CodexError(view["error"])
+    choice = choose(view["accounts"], strategy)
+    result = {"switched": choice.target is not None, "strategy": strategy,
+              "warnings": [f"Skipped {skipped}" for skipped in choice.skipped]}
+    if not as_json:
+        for skipped in choice.skipped:
+            print(f"{accent('Skipping')} {skipped}")
+        if not choice.target:
+            print(choice.message)
+    elif not choice.target:
+        current = next((row for row in view["accounts"] if row["active"]), None)
+        to = current and {key: current[key] for key in ACCOUNT_KEYS}
+        print(json.dumps({"schemaVersion": 1, "provider": "codex", "to": to, **result,
+                          "reason": choice.reason, "message": choice.message}, indent=2))
+    return choice.target, result
 
 
 def main(argv: list[str], prog: str) -> None:
@@ -128,7 +156,16 @@ def main(argv: list[str], prog: str) -> None:
                     raise CodexError("Missing API key.")
             account = store.login(args.account, args.alias, args.method, key)
         elif verb == "switch":
-            account = store.switch(args.account)
+            picked = {}  # what --strategy adds to the JSON result
+            if args.strategy:
+                if args.account:
+                    parser.error("--strategy cannot be combined with an account")
+                target, picked = _pick(args.strategy, as_json)
+                if not target:
+                    return
+                account = store.switch(target["number"], expected=target["uid"])
+            else:
+                account = store.switch(args.account)
             running = daemon.running()
             restart = running and args.restart_daemon
             if running and not restart and not as_json and sys.stdin.isatty() and sys.stdout.isatty():
@@ -140,7 +177,7 @@ def main(argv: list[str], prog: str) -> None:
             if restart:
                 daemon.restart(account.uid)
             if as_json:
-                result = {"schemaVersion": 1, "provider": "codex", "to": account_info(account)}
+                result = {"schemaVersion": 1, "provider": "codex", "to": account_info(account), **picked}
                 if running:
                     result["daemonRestarted"] = restart
                     if not restart:
@@ -150,7 +187,7 @@ def main(argv: list[str], prog: str) -> None:
             label = "Selected on disk:" if running and not restart else "Switched to"
             print(f"{accent(label)} Codex Account-{account.number} ({account.label})")
             try:
-                print(text(snapshot(internal=True)))
+                print(text(snapshot(internal=True, reuse_s=REUSE_S if picked else 0)))
             except Exception:
                 # The switch has committed. Never report a failed repaint as a failed switch.
                 print(dimmed("  (usage display unavailable — run `cswap codex list` to retry)"))

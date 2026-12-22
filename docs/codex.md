@@ -33,12 +33,16 @@ Slots and aliases are local to each provider. Use a number, alias, or exact emai
 | `cswap codex list --usable-first` | List accounts you can use now first, then those at a limit, soonest usable first. Works like Claude's option. |
 | `cswap codex list --token-status` | Add the state of each ChatGPT login's token: fresh or expired, and until when. |
 | `cswap codex switch` | Rotate to the next enabled Codex login. |
+| `cswap codex switch --strategy best` | Switch to the account with the most quota left. Stays put unless one is known to have more left than the current one. |
+| `cswap codex switch --strategy next-available` | Rotate, skipping accounts at a limit. |
 | `cswap switch --provider codex 2` | Same as `cswap codex switch 2`. An explicit target can be disabled. |
 | `cswap codex disable 2` / `enable 2` | Skip or include that slot during manual rotation. |
 | `cswap codex alias 2 work` | Name or rename a login. Use `alias 2 --unset` to clear it. |
 | `cswap codex login 2` | Sign in again to the same inactive account and workspace. |
 | `cswap codex run work -- exec "Summarize the tests"` | Run an inactive login without changing the live login. |
 | `cswap codex remove 2` | Forget an inactive login after confirmation. Does not revoke access or delete conversations. |
+
+Both strategies count an account's main limits, not extra ones that cover a single model or feature. They skip accounts that are disabled, need a new sign-in or are open in `cswap codex run`. When they stay put, they say why and `--restart-daemon` does nothing.
 
 `list`, `status`, `alias`, the dashboard and `watch` show Claude first and Codex second once Codex is configured. Use `cswap claude list` or `cswap codex list` for one service. Both prefixes work with `status`, `alias`, `add`, `login`, `switch`, `remove`, `enable`, `disable` and `run`. Scripts can still use `--provider claude` or `--provider codex` with `list`, `status`, `alias`, `switch`, `remove`, `enable` and `disable`.
 

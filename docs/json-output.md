@@ -25,7 +25,7 @@ When there is a Codex account index, `list --json` and `status --json` retain al
 
 `--usable-first` orders the rows as it does [for Claude](#optional-row-fields).
 
-`cswap codex switch --json` never prompts. If a server is running, `daemonRestarted` indicates whether the explicit `--restart-daemon` option restarted it. `list` and `status` may include a `warning` when a daemon appears older than the disk login.
+`cswap codex switch --json` never prompts. With `--strategy` its result also has `switched`, `strategy` and `warnings` (the accounts skipped), and when nothing was switched the `reason`: `usage-unavailable`, `already-best`, `candidates-exhausted` or `no-valid-target`, with a `message`. `to` is then the account in use, or null without one. If a server is running, `daemonRestarted` indicates whether the explicit `--restart-daemon` option restarted it. `list` and `status` may include a `warning` when a daemon appears older than the disk login.
 
 ## Claude usage windows
 

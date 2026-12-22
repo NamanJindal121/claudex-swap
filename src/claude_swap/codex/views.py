@@ -237,6 +237,9 @@ def _ask(pending: list[tuple[dict, Login]], cache: UsageStore, identities: dict)
         _show(row, reading["state"], entry)
 
 
+ACCOUNT_KEYS = ("number", "email", "alias", "workspace", "disabled", "label")
+
+
 def account_info(account: Account) -> dict:
     return {"number": str(account.number), "email": account.email or None,
             "alias": account.alias or None, "workspace": account.workspace or None,
@@ -271,6 +274,7 @@ def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False
                     continue
                 row = account_info(account)
                 row["uid"] = account.uid
+                row["running"] = store.is_running(account.uid)
                 row["active"] = active
                 result["accounts"].append(row)
                 entry = entries[row["number"]]
@@ -307,7 +311,7 @@ def _finish(result: dict, internal: bool, status: bool) -> dict:
         for row in result["accounts"]:
             if not status and (usable_at := availability(row).resets_at):
                 row["usableAt"] = usable_at
-            del row["uid"]
+            del row["uid"], row["running"]
             row |= _json_fields(row["usage"]["state"], row.pop("entry"))
     return result
 

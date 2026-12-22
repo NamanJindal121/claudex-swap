@@ -256,6 +256,14 @@ class Store:
                 raise CodexError("This Codex account is running. Close that session first.")
             pid_file.unlink()
 
+    def is_running(self, uid: str) -> bool:
+        """Whether a ``run`` session is using this account."""
+        try:
+            self._idle(self.profile(uid))
+        except CodexError:
+            return True
+        return False
+
     def _record_edit(self, account: Account, action: str) -> None:
         # Recovery needs only the ID: restore an interrupted registration
         # without an alias, or finish removal if the credential is gone.

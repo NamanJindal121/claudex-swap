@@ -520,6 +520,51 @@ def test_usable_first_orders_like_claude(store, usage, monkeypatch, capsys):
     assert "usable in" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("strategy, readings, disabled, picks", [
+    ("best", dict(a=used(50), b=used(40), c=used(10, 90)), "", "b"),
+    ("best", dict(a=used(50), b=used(50)), "", "already-best"),
+    ("best", dict(a=used(50), b=used(60), c={"state": "unavailable"}), "", "usage-unavailable"),
+    ("best", dict(a={"state": "unavailable"}, b=used(0)), "", "usage-unavailable"),
+    ("best", dict(a=used(100), b=used(0, 100)), "", "candidates-exhausted"),
+    ("best", dict(a=used(50), b=used(0), c=used(20)), "b", "c"),
+    ("next-available", dict(a=used(0), b=used(100), c=used(99)), "", "c"),
+    ("next-available", dict(a=used(0), b={"state": "unavailable"}, c=used(0)), "", "b"),
+    ("next-available", dict(a=used(0), b=used(0, 100)), "", "candidates-exhausted"),
+    ("next-available", dict(a=used(0), b=used(0)), "b", "no-valid-target"),
+])
+def test_switch_strategies(store, usage, monkeypatch, capsys, strategy, readings, disabled, picks):
+    usage(**readings)
+    if disabled:
+        store.edit(disabled, "disable")
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "switch", "--strategy", strategy, "--json")
+    result = json.loads(capsys.readouterr().out)
+    assert result["strategy"] == strategy
+    if len(picks) == 1:
+        assert result["switched"] and result["to"]["workspace"] == picks
+    else:
+        assert not result["switched"] and result["reason"] == picks and result["to"]["workspace"] == "a"
+    assert Login.read(store.home).workspace == result["to"]["workspace"]
+
+
+def test_strategies_skip_accounts_a_switch_would_fail_on(store, usage, monkeypatch, capsys):
+    usage(a=used(90), signedout=used(0), running=used(0), c=used(10))
+    with store.locked():
+        folders = {a.workspace: store.profile(a.uid) for a in store.accounts}
+    (folders["signedout"] / "auth.json").unlink()
+    (folders["running"] / "run.pid").write_text(str(os.getpid()))
+    capsys.readouterr()
+    for strategy in ("next-available", "best"):
+        invoke(monkeypatch, "codex", "switch", "--strategy", strategy)
+        assert Login.read(store.home).workspace == "c"
+        store.switch("1")
+    output = capsys.readouterr().out
+    assert "Skipping Account-2 (sign in again)" in output
+    assert "Skipping Account-3 (open in `cswap codex run`)" in output
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, "codex", "switch", "c", "--strategy", "best")
+
+
 def test_token_status_names_each_login_without_its_token(store, pair, server, monkeypatch, capsys):
     signin(monkeypatch, store, api(), "key")
     server.error = 500, {}
