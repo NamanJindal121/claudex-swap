@@ -357,7 +357,11 @@ def test_renewal_blocks_a_switch_but_not_other_accounts(store, pair, server):
 @pytest.mark.parametrize("error, state, tries", [
     ((400, {"error": "invalid_grant"}), "sign in again", 1),
     ((401, {"error": {"code": "refresh_token_reused"}}), "sign in again", 1),
+    ((403, {"error": "invalid_grant"}), "sign in again", 1),
     ((503, {}), "login expired", 2),
+    ((302, {"error": "invalid_grant"}), "login expired", 2),
+    ((429, {"error": "invalid_grant"}), "login expired", 2),
+    ((500, {"error": {"code": "refresh_token_reused"}}), "login expired", 2),
 ])
 def test_failed_renewal_keeps_the_login(store, pair, server, monkeypatch, error, state, tries):
     idle = store.profile(pair[1].uid) / "auth.json"

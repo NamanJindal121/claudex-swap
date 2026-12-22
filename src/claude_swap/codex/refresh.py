@@ -19,6 +19,8 @@ _ISSUER = "https://auth.openai.com"
 _CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 # Codex can point renewals elsewhere. Leave such a login to Codex.
 _OVERRIDES = ("CODEX_REFRESH_TOKEN_URL_OVERRIDE", "CODEX_APP_SERVER_LOGIN_CLIENT_ID")
+# Any other status is a server or proxy in trouble, whatever its body says.
+_REFUSED = (400, 401, 403)
 _DEAD = {"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"}
 
 
@@ -72,6 +74,8 @@ def renew(raw: bytes, timeout: float = 8) -> bytes | None:
             return None
     except urllib.error.HTTPError as exc:
         with exc:
+            if exc.code not in _REFUSED:
+                return None
             try:
                 code = _error_code(exc.read(64 * 1024))
             except (OSError, HTTPException, ValueError, AttributeError):
