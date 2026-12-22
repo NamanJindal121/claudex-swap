@@ -58,7 +58,7 @@ When a saved login has expired, a usage check renews it with the same request Co
 
 ## The account a proxy uses
 
-If you run a [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) proxy with ChatGPT accounts and its `account-switch` plugin, cswap can show and change the account the proxy uses. Without this setup, nothing changes and nothing is contacted.
+If you run a [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) proxy with ChatGPT accounts and its [`account-switch` plugin](https://github.com/Chaitanya-Keyal/cpa-plugin-account-switch), cswap can show and change the account the proxy uses. Install the plugin on the proxy first; its README has the steps. Without this setup, nothing changes and nothing is contacted.
 
 ```bash
 cswap codex proxy --setup https://proxy.example.com   # asks for the proxy's key, or reads it from stdin

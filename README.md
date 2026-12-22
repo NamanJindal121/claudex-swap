@@ -84,7 +84,7 @@ cswap codex switch --strategy best  # switch to the account with the most quota 
 cswap codex run personal            # run personal separately
 ```
 
-Using CLIProxyAPI with the `account-switch` plugin? [Set up `cswap codex proxy`](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#the-account-a-proxy-uses) to see and switch its ChatGPT account independently.
+Using [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) with the [`account-switch` plugin](https://github.com/Chaitanya-Keyal/cpa-plugin-account-switch)? [Set up `cswap codex proxy`](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#the-account-a-proxy-uses) to see and switch its ChatGPT account independently.
 
 ### Add the account you are logged in with
 
