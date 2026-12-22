@@ -79,7 +79,7 @@ Reviews can take me a while. I may ask for changes, or merge and tidy something 
 
 ## Merging, for maintainers
 
-Pull requests are squash-merged. Each one becomes a single commit on `main`, titled like `fix: wait for a busy lock on Windows (#21)`: a [Conventional Commit](https://www.conventionalcommits.org) with the pull request's number, and no list of the branch's commits.
+Pull requests are squash-merged. Each one becomes a single commit on `main`, titled like `fix: wait for a lock that Windows is still removing (#22)`: a [Conventional Commit](https://www.conventionalcommits.org) with the pull request's number, and no list of the branch's commits.
 
 Start every branch from `main`, not from another open pull request. Once that one is squashed, a branch built on it conflicts with itself.
 
@@ -97,7 +97,7 @@ git merge FETCH_HEAD
 - **Merge that pull request with a merge commit.** It is the one exception. After a squash or a rebase, Git forgets which upstream changes are already here, and the next merge conflicts with them again.
 - **The macOS tests must run on it.** If they didn't start by themselves, start them: Actions → macOS → Run workflow, on that branch.
 - **Never push upstream's tags here.** Their versions would mix with ours. `--no-tags` keeps them out of your checkout too.
-- **Keep Codex code in `src/claude_swap/codex/`** where you can. The less we change in upstream's files, the less conflicts.
+- **Keep Codex code in `src/claude_swap/codex/`** where you can. The less we change in upstream's files, the fewer conflicts.
 
 ## Stuck?
 
