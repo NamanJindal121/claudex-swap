@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -1779,6 +1780,67 @@ class TestDashboard:
         from claude_swap.tui.app import CswapApp
 
         assert CswapApp.ENABLE_COMMAND_PALETTE is False
+
+
+@pytest.mark.asyncio
+class TestBarsLineUp:
+    """The bars of all cards on a page start in one column, whichever service
+    an account belongs to and whichever limits it has."""
+
+    LONG = "GPT-5.3 Spark"
+
+    def _bars(self, *texts) -> list[tuple[int, int]]:
+        found = (re.search("[━╸─┃]{5,}", line) for text in texts for line in text.plain.splitlines())
+        return [(bar.start(), len(bar.group())) for bar in found if bar]
+
+    async def _pages(self, tmp_path, monkeypatch, *, claude: str, codex: str | None, width: int):
+        """The bars of the dashboard's cards and of the ``cswap watch`` page's."""
+        from claude_swap.codex import views
+        from claude_swap.tui.widgets import AccountCard, AccountsPanel
+
+        week = {"seconds": 604800, "usedPercent": 40, "resetAt": int(time.time()) + 86400 * 4}
+        rows = [{
+            "number": "1", "uid": "one", "email": "work@example.com", "alias": None,
+            "workspace": "work", "active": True, "disabled": False, "running": False,
+            "usage": {"state": "ok"},
+            "entry": UsageEntry(
+                last_good={"windows": [week], "scoped": [{"name": codex, **week}] if codex else []},
+                fetched_at=time.time(), age_s=0,
+            ),
+        }]
+        monkeypatch.setattr(views, "snapshot", lambda **_: {"accounts": rows})
+        codex_logins()
+        app = make_app(FakeSwitcher([
+            make_account(1, active=True),
+            make_account(2, entry=make_entry(scoped=[(claude, 40.0)])),
+        ], tmp_path))
+        async with app.run_test(size=(width, 40)) as pilot:
+            await settle(pilot)
+            dashboard = self._bars(app.screen.query_one(AccountsPanel).render())
+            await pilot.press("w")
+            await settle(pilot)
+            return dashboard, self._bars(*(card.render() for card in app.screen.query(AccountCard)))
+
+    @pytest.mark.parametrize("codex, label", [(None, "Fable"), (LONG, f"{LONG} 7d")])
+    async def test_on_the_watch_page(self, tmp_path, monkeypatch, codex, label):
+        _, watch = await self._pages(tmp_path, monkeypatch, claude="Fable", codex=codex, width=100)
+        assert len(watch) == (7 if codex else 6)
+        assert set(watch) == {(len(f"    {label} "), 30)}
+
+    @pytest.mark.parametrize("codex, label", [(None, "5h"), (LONG, f"{LONG} 7d")])
+    async def test_on_the_dashboard(self, tmp_path, monkeypatch, codex, label):
+        """Only the accounts in use have bars there, so only their labels count."""
+        dashboard, _ = await self._pages(
+            tmp_path, monkeypatch, claude="Fable", codex=codex, width=100
+        )
+        assert len(dashboard) == (4 if codex else 3)
+        assert set(dashboard) == {(len(f"    {label} "), 30)}
+
+    async def test_a_narrow_window_keeps_each_cards_own_column(self, tmp_path, monkeypatch):
+        _, watch = await self._pages(tmp_path, monkeypatch, claude="Fable", codex=self.LONG, width=64)
+        assert {start for start, _ in watch} == {
+            len("    5h "), len("    Fable "), len(f"    {self.LONG} 7d "),
+        }
 
 
 @pytest.mark.asyncio
