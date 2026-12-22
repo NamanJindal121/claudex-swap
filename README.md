@@ -31,10 +31,10 @@ pipx install claudex-swap
 From GitHub, with Git:
 
 ```bash
-uv tool install git+https://github.com/NamanJindal121/claudex-swap.git@v0.2.1
+uv tool install git+https://github.com/NamanJindal121/claudex-swap.git@v0.3.0
 ```
 
-Or download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/claudex-swap/releases/tag/v0.2.1). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./claudex_swap-0.2.1-py3-none-any.whl`.
+Or download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/claudex-swap/releases/tag/v0.3.0). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./claudex_swap-0.3.0-py3-none-any.whl`.
 
 </details>
 
@@ -84,7 +84,7 @@ cswap codex switch --strategy best  # switch to the account with the most quota 
 cswap codex run personal            # run personal separately
 ```
 
-Using CLIProxyAPI with the `account-switch` plugin? [Set up `cswap codex proxy`](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#the-account-a-proxy-uses) to see and switch its ChatGPT account independently.
+Using [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) with the [`account-switch` plugin](https://github.com/Chaitanya-Keyal/cpa-plugin-account-switch)? [Set up `cswap codex proxy`](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#the-account-a-proxy-uses) to see and switch its ChatGPT account independently.
 
 ### Add the account you are logged in with
 
