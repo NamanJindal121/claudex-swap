@@ -23,7 +23,7 @@ plan name, so its organization type claims the label.
 ``subscription_status`` does not move at cancellation, only at lapse, so a
 cancelled-but-still-running subscription is indistinguishable from one that
 will renew. That is why renewal is not shown. Expired is ``canceled`` together
-with the free tier — both, so neither field alone can mark an account.
+with the free tier and no billing, so no field alone can mark an account.
 
 Paced on its own clock and stored in its own file, never through the usage
 store. The usage endpoint is rate limited and backs off per account; a plan
@@ -212,11 +212,17 @@ def plan_label(plan: dict | None) -> str | None:
 
 
 def is_expired(plan: dict | None) -> bool:
-    """A subscription that has lapsed: ``canceled`` AND back on the free tier."""
+    """A subscription that has lapsed: ``canceled``, back on the free tier and
+    no longer billed.
+
+    A running Pro plan reports the free tier, and one billed through Google
+    Play has been seen reporting ``canceled`` too, so check the billing as well.
+    """
     return (
         bool(plan)
         and plan.get("subscriptionStatus") == "canceled"
         and plan.get("tier") == FREE_TIER
+        and plan.get("billingType") in (None, "none")
     )
 
 
