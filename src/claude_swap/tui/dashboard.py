@@ -86,9 +86,11 @@ class DashboardScreen(Screen):
         ]
 
     def _add_entries(self) -> MenuEntries:
+        snap = self.app.snapshot
+        saved = "  (already saved, refreshes the copy)" if snap and snap.active_number else ""
         return [
             ("Sign in to another account…", "add-signin"),
-            ("From current Claude Code login", "add-login"),
+            (f"From current Claude Code login{saved}", "add-login"),
             ("From a setup-token / API key…", "add-token"),
             _BACK,
         ]

@@ -25,7 +25,7 @@ A profile lives in `sessions/<slot>-<email>/` under the [backup directory](../RE
 
 On macOS, Claude Code keeps each profile's login in a Keychain item of its own, separate from the default login's.
 
-A profile is removed together with its account (`cswap remove`), and all of them by `cswap purge`. When the account's stored login is replaced (you sign in to it again, or import it), the profile takes the new login on its next launch. A session that is running at that moment keeps its own copy until it exits.
+A profile is removed together with its account (`cswap remove`), and all of them by `cswap purge`. Conversations that only the profile holds go with it, and `cswap remove` says so before asking. When the account's stored login is replaced (you sign in to it again, or import it), the profile takes the new login on its next launch. A session that is running at that moment keeps its own copy until it exits.
 
 ## What a session shares with `~/.claude`
 

@@ -1284,11 +1284,11 @@ def run(switcher) -> int:
 
         def _make_remove(self, num):
             def cb(_sender):
-                desktop_note = self.switcher.desktop_removal_note(str(num))
+                note = self.switcher.removal_note(str(num))
                 if rumps.alert(
                     title="Remove account",
                     message=f"Remove account {num}?"
-                    + (f"\n\n{desktop_note}" if desktop_note else ""),
+                    + (f"\n\n{note}" if note else ""),
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK
