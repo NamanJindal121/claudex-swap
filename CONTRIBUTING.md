@@ -56,6 +56,8 @@ The tests never touch your real accounts: they run in a temporary home with a fa
 
 A bug fix should come with a test that fails without it. CI runs on Linux and Windows, and on macOS when a change touches the code only a Mac can test; if you could only try one of them, say so in the pull request and that is fine.
 
+If your change is visible on screen, retake the README's screenshots with `uv run python scripts/screenshots.py`. It runs on Linux and needs Chrome or Chromium; the accounts in the pictures are examples, never yours.
+
 There is no formatter or linter to run. Match the code around your change.
 
 ## Finding your way around
