@@ -1843,6 +1843,7 @@ class TestBarsLineUp:
         }
 
 
+@pytest.mark.asyncio
 class TestWatchScreen:
     def _fake(self, tmp_path):
         return FakeSwitcher(
