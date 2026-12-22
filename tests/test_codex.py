@@ -483,17 +483,20 @@ def test_daemon_switch_json_requires_explicit_restart(store, pair, monkeypatch, 
 def test_daemon_restart_rechecks_selection(store, pair, monkeypatch):
     from claude_swap.codex import daemon
 
-    run = Mock()
-    monkeypatch.setattr(subprocess, "run", run)
+    start = Mock()
+    command = start.return_value
+    command.wait.return_value = 0
+    monkeypatch.setattr(subprocess, "Popen", start)
     with pytest.raises(CodexError, match="changed"):
         daemon.restart(pair[1].uid)
-    run.assert_not_called()
+    start.assert_not_called()
     daemon.restart(pair[0].uid)
-    assert run.call_args.args[0] == ["codex", "app-server", "daemon", "restart"]
-    assert run.call_args.kwargs["timeout"] > 300  # the longest Codex can wait for a turn
-    run.side_effect = subprocess.TimeoutExpired("codex", 1)
+    assert start.call_args.args[0] == ["codex", "app-server", "daemon", "restart"]
+    assert command.wait.call_args.args[0] > 300  # the longest Codex can wait for a turn
+    command.wait.side_effect = subprocess.TimeoutExpired("codex", 1)
     with pytest.raises(CodexError, match="may be stopped. Run `codex app-server daemon restart`"):
         daemon.restart(pair[0].uid)
+    command.kill.assert_not_called()  # it may still finish
 
 
 def test_daemon_warning_preserves_disk_identity(store, pair, monkeypatch):

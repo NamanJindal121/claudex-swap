@@ -8,6 +8,7 @@ it without an explicit confirmation, or hold an auth lock while restarting.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 
 from . import CodexError, codex_home
@@ -24,6 +25,8 @@ PROMPT = (
 # Codex 0.179.0 waits shutdownGraceSeconds for running turns (60 by default, 300 at
 # most), then stops and starts the server. Giving up before it does leaves none running.
 _RESTART_TIMEOUT_S = 400
+_DETACHED = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+             else {"start_new_session": True})
 
 
 def may_be_stale() -> bool:
@@ -53,10 +56,13 @@ def restart(expected_uid: str) -> None:
         current = Login.read(codex_home())
         if not current or current.uid != expected_uid:
             raise CodexError("The live login changed. Codex server not restarted.")
-        subprocess.run(
+        # Detached: ending it halfway, by Ctrl-C or a timeout, would leave no server running.
+        command = subprocess.Popen(
             ["codex", "app-server", "daemon", "restart"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_RESTART_TIMEOUT_S, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_DETACHED,
         )
+        if command.wait(_RESTART_TIMEOUT_S):
+            raise subprocess.SubprocessError
     except (OSError, subprocess.SubprocessError):
         raise CodexError(
             "Login selected on disk, but the Codex server restart was not confirmed. "
