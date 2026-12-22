@@ -1793,12 +1793,12 @@ def _menubar_extra_missing() -> str | None:
 
     method = _detect_install_method()
     if method == "uv":
-        remedy = "uv tool install --force '.[menubar]'"
+        remedy = "uv tool install --force 'claudex-swap[menubar]'"
     elif method == "pipx":
-        remedy = "pipx install --force '.[menubar]'"
+        remedy = "pipx install --force 'claudex-swap[menubar]'"
     else:
-        remedy = "pip install '.[menubar]'"
-    return f"The menu bar needs the 'menubar' extra. From the claudex-swap checkout, run: {remedy}"
+        remedy = "pip install 'claudex-swap[menubar]'"
+    return f"The menu bar needs the 'menubar' extra. Install it with: {remedy}"
 
 
 def _menubar_foreground(switcher, service_pid: int | None, *, worker: bool) -> int:
@@ -2139,7 +2139,7 @@ Commands:
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
-  %(prog)s upgrade                    show GitHub update instructions
+  %(prog)s upgrade                    update cswap to the latest release
   %(prog)s purge                      remove Claude account backups and settings
 
 Aliases: ls=list  rm=remove  update=upgrade""",
@@ -2753,7 +2753,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         print(json.dumps(payload, indent=2))
 
     # Passive update notification (never fails). Skipped after --purge so we
-    # don't immediately recreate <backup_root>/cache/update_check.json inside
+    # don't immediately recreate <backup_root>/cache/claudex_update_check.json inside
     # the directory we just deleted. Skipped after --upgrade as a safety guard
     # in case the dispatch is later refactored to fall through. Skipped when
     # `updates.check` is false, so no request goes to PyPI at all.

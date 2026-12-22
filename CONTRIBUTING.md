@@ -54,7 +54,9 @@ uv run pytest tests/test_usage_store.py -n 0 --pdb   # no parallelism, stop in t
 
 The tests never touch your real accounts: they run in a temporary home with a fake Keychain.
 
-A bug fix should come with a test that fails without it. CI runs on Linux, macOS and Windows; if you could only try one of them, say so in the pull request and that is fine.
+A bug fix should come with a test that fails without it. CI runs on Linux and Windows, and on macOS when a change touches the code only a Mac can test; if you could only try one of them, say so in the pull request and that is fine.
+
+If your change is visible on screen, retake the README's screenshots with `uv run python scripts/screenshots.py`. It runs on Linux and needs Chrome or Chromium; the accounts in the pictures are examples, never yours.
 
 There is no formatter or linter to run. Match the code around your change.
 
