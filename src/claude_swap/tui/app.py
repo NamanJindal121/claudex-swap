@@ -569,10 +569,12 @@ class CswapApp(App):
             lambda confirmed: self._start_action("Add current Codex login", add) if confirmed else None,
         )
 
-    def action_add_codex_signin(self) -> None:
+    def action_add_codex_signin(self, method: str | None = None) -> None:
+        """Sign in through the browser, or with ``method`` as ``cswap codex login`` takes it."""
+
         def sign_in():
             try:
-                account = Store().login(None, "", None, None)
+                account = Store().login(None, "", method, None)
             except KeyboardInterrupt:
                 print("Sign-in cancelled. Nothing was changed.")
                 return
@@ -583,15 +585,20 @@ class CswapApp(App):
         self.push_screen(
             ConfirmModal(
                 "Sign in to another account through Codex?\n\n"
-                "The dashboard steps aside while Codex signs in through your "
-                "browser. The account you are using stays active.\n\n"
-                "Without a browser on this machine, run "
-                "`cswap codex login --device-auth` instead.",
+                + (
+                    "The dashboard steps aside while Codex shows a link and a "
+                    "code. Open the link on any device and enter the code there. "
+                    if method else
+                    "The dashboard steps aside while Codex signs in through your "
+                    "browser. "
+                )
+                + "The account you are using stays active.",
                 title="Add Codex account",
                 yes_label="Sign in",
             ),
             lambda confirmed: self._sign_in(
-                "Sign in to another Codex account", sign_in, "cswap codex login",
+                "Sign in to another Codex account", sign_in,
+                " ".join(filter(None, ("cswap codex login", method))),
             ) if confirmed else None,
         )
 

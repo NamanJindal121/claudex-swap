@@ -190,6 +190,7 @@ class DashboardScreen(Screen):
             ],
             [
                 ("Sign in to another account…", "add-codex-signin"),
+                ("Sign in with a device code…", "add-codex-device"),
                 ("From current Codex login", "add-codex-login"),
             ] if self.app.codex_offered else [],
         )
@@ -284,6 +285,7 @@ class DashboardScreen(Screen):
             "add-login": app.action_add_current,
             "add-token": app.action_add_token,
             "add-codex-signin": app.action_add_codex_signin,
+            "add-codex-device": partial(app.action_add_codex_signin, "--device-auth"),
             "add-codex-login": app.action_add_codex_current,
             "quit": app.exit,
         }

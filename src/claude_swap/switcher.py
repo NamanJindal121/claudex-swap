@@ -280,20 +280,21 @@ SENTINEL_NOTES = {
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
-    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
+    USAGE_NO_CREDENTIALS: "no credentials — run: cswap login",
+    USAGE_RELOGIN_REQUIRED: "re-login needed — run: cswap login",
 }
 
 
 def sentinel_note(sentinel: str, account_num: str | int | None = None) -> str:
     """The note shown under an account in a sentinel state.
 
-    The re-login note ends in the command that repairs it. That command takes
-    the account's number when the caller has one, which pre-fills the
+    The notes that need a new sign-in end in the command for it. That command
+    takes the account's number when the caller has one, which pre-fills the
     account's address on the sign-in page; without a number it still repairs
     the account once the browser signs that account in.
     """
     note = SENTINEL_NOTES.get(sentinel, sentinel)
-    if sentinel == USAGE_RELOGIN_REQUIRED and account_num is not None:
+    if sentinel in (USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED) and account_num is not None:
         return f"{note} {account_num}"
     return note
 

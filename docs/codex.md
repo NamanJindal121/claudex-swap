@@ -4,7 +4,7 @@ Claudex-Swap adds Codex to `cswap`; the original `claude-swap` package does not 
 
 ## First switch
 
-If you already use Codex, **save your current login before you switch**. Use `cswap codex login` for the next account, not `codex logout` or another plain `codex login`. Replacing the live login outside cswap can lose the only copy of that login.
+If you already use Codex, **save your current login before you switch**. Use `cswap codex login` for the next account, not `codex logout` or another plain `codex login`. Those sign the current account out at OpenAI too, so a saved copy stops working as well, and you have to sign in to that account again.
 
 ```bash
 cswap codex add --alias personal   # register the login used by plain codex
@@ -16,7 +16,7 @@ cswap status                       # check both active accounts and their usage
 cswap codex switch personal
 ```
 
-No live login yet? Skip `add`, use `cswap codex login --alias personal`, then `cswap codex switch personal`. A new `login` does not activate the account. `--device-auth` uses Codex's device flow. `--with-api-key` reads a key from stdin or a hidden prompt. Do not put a key in the command line.
+No live login yet? Skip `add`, use `cswap codex login --alias personal`, then `cswap codex switch personal`. A new `login` does not activate the account. `--device-auth` signs in with a code you enter on any device, for a machine without a browser. The dashboard's "Add account" offers both. `--with-api-key` reads a key from stdin or a hidden prompt. Do not put a key in the command line.
 
 ## If `/status` shows the previous login
 
@@ -54,7 +54,7 @@ For registered ChatGPT logins, cswap reads the primary and secondary limits dire
 
 When a check fails, the last numbers stay, as they do for Claude accounts. Once they are three minutes old they are headed by their age and the failure, for example `last read 6m ago (http-429)`. cswap then waits before it asks again, even if you press `f`: 30 seconds after the first failure, doubling up to 10 minutes, or longer if the server says so. Numbers belong to the account, not to its slot, so a reused slot starts empty.
 
-When a saved login has expired, a usage check renews it with the same request Codex sends and saves the new login. The live login is left to Codex: a refresh token works only once, and if cswap and a running Codex sent it at the same moment, one of them would be refused. If it has expired, the usage says `login expired, run codex to renew it`. A login in a `cswap codex run` session is left to that session. `renewed login not saved` means the renewal worked but the new login couldn't replace the saved one. cswap keeps it and finishes the save at the next check, switch or run. A renewed login that doesn't match the account is kept too, but never put in its place. `sign in again` means the server refused the renewal for good: use `cswap codex login <slot>`, or `codex login` for the live account. The last two states replace the usage bars; only `last seen 53% used · 2h ago` stays below them.
+When a saved login has expired, a usage check renews it with the same request Codex sends and saves the new login. The live login is left to Codex: a refresh token works only once, and if cswap and a running Codex sent it at the same moment, one of them would be refused. If it has expired, the usage says `login expired, run codex to renew it`. A login in a `cswap codex run` session is left to that session. `renewed login not saved` means the renewal worked but the new login couldn't replace the saved one. cswap keeps it and finishes the save at the next check, switch or run. A renewed login that doesn't match the account is kept too, but never put in its place. `sign in again` means the server refused the renewal for good. The command to run is shown with it: `cswap codex login <slot>`, or `codex login` for the live account. The last two states replace the usage bars; only `last seen 53% used · 2h ago` stays below them.
 
 ## Storage and concurrency
 

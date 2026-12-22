@@ -498,6 +498,8 @@ def test_renewed_login_that_does_not_match_is_kept_aside(store, pair, server, mo
         assert views.snapshot()["accounts"][1]["usage"] == {
             "state": "renewed login not saved",
             "note": "it doesn't match this account, sign in again"}
+    shown = views.card(views.snapshot(internal=True)["accounts"][1]).usage.sentinel
+    assert shown == "renewed login doesn't match, sign in again: cswap codex login 2"
     with pytest.raises(CodexError, match="doesn't match this account"):
         store.switch("office")
     assert server.grants == ["idle"] and (profile / "auth.json").read_bytes() == expired
@@ -633,6 +635,47 @@ def test_dead_login_is_not_hidden_by_old_numbers(store, pair, server):
         assert rendered.index("sign in again") < rendered.index("last seen 5% used")
         assert "5h" not in rendered
     assert server.checks.count("two") == 1 and len(server.grants) == 1
+
+
+def notes(columns=80):
+    """What each account shows in place of its usage, on every view that names it."""
+    from claude_swap.tui.widgets import account_card_text, mini_account_text
+
+    view = views.snapshot(internal=True)
+    shown = []
+    for row in view["accounts"]:
+        acc = views.card(row)
+        note = acc.usage.sentinel
+        assert views.text(view).count(note) == 1
+        assert note in account_card_text(acc, columns).plain and note in mini_account_text(acc, time.time()).plain
+        assert max(map(len, views.text(view).splitlines())) <= columns
+        shown.append(note)
+    return shown
+
+
+def test_a_dead_login_is_shown_with_the_command_that_works(store, pair, server, monkeypatch):
+    server.error = 400, {"error": "invalid_grant"}
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", refresh="dead", expires=0))
+    signin(monkeypatch, store, api("test-only-key"), "key")
+    (store.profile(store.accounts[2].uid) / "auth.json").unlink()
+    (store.home / "auth.json").write_bytes(chat("one", refresh="dead", expires=0))
+    store._note_renewal(Login.read(store.home), dead=True)
+    assert notes(columns=60) == [
+        "sign in again: codex login",
+        "sign in again: cswap codex login 2",
+        "sign in again: cswap codex login 3 --with-api-key",
+    ]
+    status = views.text(views.snapshot(status=True, internal=True), status=True)
+    assert "  sign in again: codex login" in status.splitlines()
+    assert [row["usage"] for row in views.snapshot()["accounts"]] == [{"state": "sign in again"}] * 3
+
+    # Each command repairs its account. cswap's own refuses the login in use.
+    with pytest.raises(CodexError, match="Already live"):
+        signin(monkeypatch, store, chat("one"), target="1")
+    (store.home / "auth.json").write_bytes(chat("one"))  # what a plain `codex login` leaves
+    signin(monkeypatch, store, chat("two"), target="2")
+    signin(monkeypatch, store, api("test-only-key"), target="3")
+    assert states() == ["ok", "ok", "API key"]
 
 
 def test_refused_login_waits_until_it_is_replaced(store, server):
