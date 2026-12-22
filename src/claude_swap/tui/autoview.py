@@ -265,8 +265,8 @@ class AutoScreen(Screen):
         if self._engine.dry_run:
             self.app.push_screen(
                 ConfirmModal(
-                    "Go live? claudex-swap will switch your active account "
-                    "automatically when the threshold is reached.\n\n"
+                    self.app.name_claude("Go live? claudex-swap will switch your active account ")
+                    + "automatically when the threshold is reached.\n\n"
                     "(Same behavior as running `cswap auto` in a terminal.)",
                     title="Go live",
                     yes_label="Go live",

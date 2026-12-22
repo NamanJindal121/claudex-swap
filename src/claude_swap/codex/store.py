@@ -110,6 +110,7 @@ class Store:
         self.journal = self.root / "switch.json"
         self._reservation = self.root / "hot-reload.json"
         self.accounts: list[Account] = []
+        self.switched = False  # whether the last switch() changed the live login
         self.skipped: list[Account] = []  # passed over by the last rotation: dead logins
 
     def profile(self, uid: str) -> Path:
@@ -363,6 +364,7 @@ class Store:
         return bool(renewed) and not self._match(login, renewed)
 
     def switch(self, target: str | None = None, *, expected: str | None = None) -> Account:
+        self.switched = False
         check_storage(self.home)
         with self.locked(), _auth_locks(self.home):
             live = Login.read(self.home)
@@ -397,6 +399,7 @@ class Store:
                 except BaseException:
                     self._recover_switch(old, account.uid)
                     raise
+                self.switched = True
                 self.journal.unlink()
                 return account
 

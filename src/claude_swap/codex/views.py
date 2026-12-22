@@ -412,13 +412,14 @@ def card(row: dict) -> AccountSnapshot:
     )
 
 
+@printer.codex_accent()
 def text(view: dict, *, status: bool = False, usable_first: bool = False,
          token_status: bool = False) -> str:
     from claude_swap.switcher import (
         _usable_in, _usage_entry_lines, account_heading, fit_usage_layout, status_heading,
     )
 
-    lines = [printer.bolded("Codex")]
+    lines = [printer.bold_accent("Codex")]
     if view.get("error"):
         lines.append(printer.dimmed(view["error"]))
     if view.get("warning"):

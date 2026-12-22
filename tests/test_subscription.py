@@ -262,6 +262,15 @@ class TestIsExpired:
     def test_cancelled_still_in_period_is_not_expired(self):
         assert not subscription.is_expired(CANCELLED_IN_PERIOD)
 
+    def test_canceled_while_still_billed_is_not_expired(self):
+        # Measured on a running Pro plan billed through Google Play (2026-12-22).
+        assert not subscription.is_expired({
+            "tier": "default_claude_ai",
+            "organizationType": "claude_pro",
+            "billingType": "google_play_subscription",
+            "subscriptionStatus": "canceled",
+        })
+
     def test_lapsed_is_expired(self):
         assert subscription.is_expired(LAPSED)
 

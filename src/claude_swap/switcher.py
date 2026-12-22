@@ -5673,7 +5673,7 @@ class ClaudeAccountSwitcher:
             warning(f"Warning: Account-{account_num} ({email}) is currently active")
 
         if not assume_yes:
-            note = self.desktop_removal_note(account_num)
+            note = self.removal_note(account_num)
             if note:
                 print(note)
             confirm = input(
@@ -5719,23 +5719,31 @@ class ClaudeAccountSwitcher:
             account.get("organizationUuid", "") or "",
         )
 
-    def desktop_removal_note(self, account_num: str) -> str | None:
-        """The sentence a confirmation shows before an account is removed,
-        when the account has a Claude Desktop folder that goes with it."""
+    def removal_note(self, account_num: str) -> str | None:
+        """What a confirmation says before an account is removed, when more goes
+        with it than its login: a Claude Desktop folder, or conversations that
+        only its ``cswap run`` profile holds (history not shared)."""
         from claude_swap import desktop
+        from claude_swap.session import is_link
 
         data = self._get_sequence_data() or {}
         account = data.get("accounts", {}).get(str(account_num))
         if not account:
             return None
+        notes = []
         folder = self._desktop_dir(account)
-        if not folder.exists():
-            return None
-        size_mb = desktop.folder_size(folder) / 1_000_000
-        return (
-            f"Its Claude Desktop folder ({size_mb:.0f} MB) is deleted too: "
-            "that window's sign-in and its list of conversations."
-        )
+        if folder.exists():
+            size_mb = desktop.folder_size(folder) / 1_000_000
+            notes.append(
+                f"Its Claude Desktop folder ({size_mb:.0f} MB) is deleted too: "
+                "that window's sign-in and its list of conversations."
+            )
+        history = self._session_dir(str(account_num), account.get("email", "")) / "projects"
+        if not is_link(history) and any(history.glob("*/*.jsonl")):
+            notes.append(
+                "Conversations saved only in its `cswap run` profile are deleted too."
+            )
+        return "\n".join(notes) or None
 
     def desktop_last_account(self, account_num: str) -> str | None:
         """Who the app's own record says was signed in last in this
