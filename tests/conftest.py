@@ -22,6 +22,7 @@ import pytest
 from claude_swap import macos_keychain as _macos_keychain
 from claude_swap import oauth as _oauth
 from claude_swap import paths as _paths
+from claude_swap import update_check as _update_check
 
 
 class RealStoreWriteBlocked(BaseException):
@@ -513,8 +514,9 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     )
     # Frozen at import from the real backup root, so no $HOME redirect reaches it.
     monkeypatch.setattr(
-        "claude_swap.update_check.CACHE_PATH",
-        _iso_dir(tmp_path_factory, "isolated_update_check") / "update_check.json",
+        _update_check,
+        "CACHE_PATH",
+        _iso_dir(tmp_path_factory, "isolated_update_check") / _update_check.CACHE_PATH.name,
     )
     if "temp_home" in request.fixturenames:
         return  # temp_home provides its own isolated home

@@ -1,6 +1,6 @@
 # Codex CLI accounts
 
-This fork adds Codex to `cswap`. From the checkout, use `uv run cswap` in place of `cswap` below. The upstream PyPI package does not include this integration.
+Claudex-Swap adds Codex to `cswap`; the original `claude-swap` package does not have these commands. From a checkout, use `uv run cswap` in place of `cswap` below.
 
 ## First switch
 

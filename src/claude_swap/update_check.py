@@ -1,7 +1,8 @@
-"""Check PyPI for newer versions of claude-swap."""
+"""Check PyPI for newer versions of claudex-swap."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -15,10 +16,12 @@ from typing import Any, NamedTuple
 from claude_swap import DISTRIBUTION
 from claude_swap.cache import CACHE_DIR, MISSING, read_cache, write_cache
 
-CACHE_PATH = CACHE_DIR / "update_check.json"
+# The original claude-swap keeps its own answer in `update_check.json` in this
+# same folder.
+CACHE_PATH = CACHE_DIR / "claudex_update_check.json"
 CACHE_TTL = 24 * 3600  # A successful lookup is kept for a day.
 FAILURE_TTL = 3600  # A failed one is retried after an hour.
-PYPI_URL = "https://pypi.org/pypi/claude-swap/json"
+PYPI_URL = f"https://pypi.org/pypi/{DISTRIBUTION}/json"
 
 _VERSION_RE = re.compile(
     r"(\d+(?:\.\d+)*)(?:[-_.]?(alpha|beta|preview|pre|rc|a|b|c)[-_.]?(\d+)?)?",
@@ -141,7 +144,7 @@ _CUTOFF_RE = re.compile(r"^[A-Za-z0-9.:+-]+$")
 
 
 def _uv_latest_version(current_version: str, cooldown: _Cooldown | None) -> str | None:
-    """The newest claude-swap release uv would install into this environment.
+    """The newest claudex-swap release uv would install into this environment.
 
     ``uv pip list --outdated`` resolves against the index the way ``uv tool
     upgrade`` does once it is handed the same exclude-newer setting, so the
@@ -174,7 +177,7 @@ def _uv_latest_version(current_version: str, cooldown: _Cooldown | None) -> str 
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     for row in rows:
-        if row.get("name") == "claude-swap":
+        if row.get("name") == DISTRIBUTION:
             latest = row.get("latest_version")
             return latest if isinstance(latest, str) else None
     return current_version
@@ -250,9 +253,9 @@ def held_back_release_notice(current_version: str) -> str | None:
             return None
     except (FileNotFoundError, ValueError):
         return None
-    take_now = 'uv tool upgrade claude-swap --exclude-newer "0 days"'
+    take_now = f'uv tool upgrade {DISTRIBUTION} --exclude-newer "0 days"'
     lines = [
-        f"claude-swap {latest} is on PyPI, but this install has a release cooldown",
+        f"{DISTRIBUTION} {latest} is on PyPI, but this install has a release cooldown",
         f"  ({cooldown.source}) that hides it from uv tool upgrade.",
     ]
     if cooldown.from_env:
@@ -262,16 +265,13 @@ def held_back_release_notice(current_version: str) -> str | None:
         if _CUTOFF_RE.match(cooldown.value):
             lines.append(
                 "  To restore the cooldown: "
-                f"uv tool upgrade claude-swap --exclude-newer {cooldown.value}"
+                f"uv tool upgrade {DISTRIBUTION} --exclude-newer {cooldown.value}"
             )
     return "\n".join(lines)
 
 
 def check_for_update(current_version: str) -> str | None:
     """Return a notification string if a newer version exists, else None."""
-    # GitHub builds must not use the upstream PyPI feed or its shared cache.
-    if DISTRIBUTION != "claude-swap":
-        return None
     try:
         method = _detect_install_method()
         cached_data = read_cache(CACHE_PATH, CACHE_TTL)
@@ -291,10 +291,15 @@ def check_for_update(current_version: str) -> str | None:
 
         if latest_version and _is_newer(latest_version, current_version):
             direct = {
-                "uv": "uv tool upgrade claude-swap",
-                "pipx": "pipx upgrade claude-swap",
+                "uv": f"uv tool upgrade {DISTRIBUTION}",
+                "pipx": f"pipx upgrade {DISTRIBUTION}",
             }.get(method or "")
-            if direct and sys.platform != "win32":
+            if method and _direct_url():
+                hint = (
+                    f"Run `{_move_to_pypi(method)}` to update "
+                    "(this copy was not installed from PyPI)."
+                )
+            elif direct and sys.platform != "win32":
                 # cswap upgrade actually performs the upgrade here.
                 hint = "Run `cswap upgrade` to update."
             elif direct:
@@ -304,7 +309,7 @@ def check_for_update(current_version: str) -> str | None:
                 # Unknown install method: cswap upgrade shows manual instructions.
                 hint = "Run `cswap upgrade` for upgrade instructions."
             return (
-                f"A newer version of claude-swap is available ({latest_version}). "
+                f"A newer version of {DISTRIBUTION} is available ({latest_version}). "
                 f"You are using {current_version}. {hint}"
             )
         return None
@@ -313,7 +318,7 @@ def check_for_update(current_version: str) -> str | None:
 
 
 def _installed_version_on_disk() -> str | None:
-    """The version claude-swap actually has on disk after an upgrade.
+    """The version claudex-swap actually has on disk after an upgrade.
 
     importlib.metadata resolves the running environment, so it still reports
     the pre-upgrade version from inside this process. A fresh interpreter
@@ -325,7 +330,7 @@ def _installed_version_on_disk() -> str | None:
     """
     code = (
         "import importlib.metadata as m\n"
-        "print(m.version('claude-swap'))"
+        f"print(m.version({DISTRIBUTION!r}))"
     )
     try:
         result = subprocess.run(
@@ -341,26 +346,50 @@ def _installed_version_on_disk() -> str | None:
     return version or None
 
 
+def _direct_url() -> dict[str, Any]:
+    """Where this copy came from if that isn't a package index, else ``{}``.
+
+    uv, pipx and pip write ``direct_url.json`` when they install from a git
+    repository, a wheel file or a folder, and leave it out for a package from
+    an index.
+    """
+    from importlib import metadata
+
+    try:
+        raw = metadata.distribution(DISTRIBUTION).read_text("direct_url.json")
+        data = json.loads(raw) if raw else {}
+    except (OSError, ImportError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _move_to_pypi(method: str) -> str:
+    """The command that replaces a copy from elsewhere with the one on PyPI.
+
+    ``uv tool upgrade`` and ``pipx upgrade`` keep to the source a tool was
+    installed from. Measured with uv and pipx 1.22: one install by name with
+    ``--force`` moves it, and their upgrade commands work from then on. The
+    menu bar's extra has to be named again, or its package is removed.
+    """
+    menubar = importlib.util.find_spec("rumps") is not None
+    package = f"'{DISTRIBUTION}[menubar]'" if menubar else DISTRIBUTION
+    tool = "uv tool" if method == "uv" else "pipx"
+    return f"{tool} install --force {package}"
+
+
 def install_identity() -> dict:
-    """``{"version", "source"}`` of the claude-swap this process runs.
+    """``{"version", "source"}`` of the claudex-swap this process runs.
 
     ``source`` is the VCS commit for a git install (importlib.metadata's
     ``direct_url.json``), else None. Two builds can share a version string and
     differ only here — anyone installed from a branch, for instance — so a
     "did the build change?" question compares both.
     """
-    from importlib import metadata
-
     from claude_swap import __version__
 
-    source = None
-    try:
-        raw = metadata.distribution(DISTRIBUTION).read_text("direct_url.json")
-        if raw:
-            source = (json.loads(raw).get("vcs_info") or {}).get("commit_id") or None
-    except (OSError, ImportError, ValueError, AttributeError, TypeError):
-        source = None  # no metadata, or not the shape pip/uv write: not a git install
-    return {"version": __version__, "source": source}
+    vcs = _direct_url().get("vcs_info")
+    source = vcs.get("commit_id") if isinstance(vcs, dict) else None
+    return {"version": __version__, "source": source or None}
 
 
 def describe_identity(identity: dict | None) -> str:
@@ -439,12 +468,6 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     """
     from claude_swap.printer import accent, error, warning
 
-    if DISTRIBUTION != "claude-swap":
-        print("claudex-swap is distributed on GitHub, not PyPI. No changes made.\n"
-              "Install the latest release wheel with: uv tool install --reinstall <wheel-path>\n"
-              "For a source checkout, update the checkout and run: uv sync --locked")
-        return 0
-
     if current_version is None:
         from claude_swap import __version__
 
@@ -454,8 +477,8 @@ def run_self_upgrade(current_version: str | None = None) -> int:
 
     method = _detect_install_method()
     commands = {
-        "uv": ["uv", "tool", "upgrade", "claude-swap"],
-        "pipx": ["pipx", "upgrade", "claude-swap"],
+        "uv": ["uv", "tool", "upgrade", DISTRIBUTION],
+        "pipx": ["pipx", "upgrade", DISTRIBUTION],
     }
     cmd = commands.get(method or "")
     if cmd is None:
@@ -464,10 +487,19 @@ def run_self_upgrade(current_version: str | None = None) -> int:
             f"  sys.prefix:     {sys.prefix}\n"
             f"  sys.executable: {sys.executable}\n"
             "To upgrade manually, run one of:\n"
-            "  uv tool upgrade claude-swap\n"
-            "  pipx upgrade claude-swap\n"
-            f"  {sys.executable} -m pip install --upgrade claude-swap\n"
+            f"  uv tool upgrade {DISTRIBUTION}\n"
+            f"  pipx upgrade {DISTRIBUTION}\n"
+            f"  {sys.executable} -m pip install --upgrade {DISTRIBUTION}\n"
             "If you installed with `pip install -e .`, use `git pull` instead."
+        )
+        return 1
+
+    if _direct_url():
+        print(
+            "This copy was installed from GitHub or a file, not from PyPI, so "
+            f"{method} can't upgrade it.\n"
+            f"To move to the latest release on PyPI, run:\n  {accent(_move_to_pypi(method))}\n"
+            "After that, `cswap upgrade` works."
         )
         return 1
 
@@ -476,7 +508,7 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     # though the package itself updates. cswap exits right after this, which
     # releases the lock, so the user can just run the command themselves.
     if sys.platform == "win32":
-        print(f"To upgrade claude-swap on Windows, run:\n  {accent(' '.join(cmd))}")
+        print(f"To upgrade {DISTRIBUTION} on Windows, run:\n  {accent(' '.join(cmd))}")
         if method == "uv":
             notice = held_back_release_notice(current_version)
             if notice:
@@ -503,9 +535,9 @@ def run_self_upgrade(current_version: str | None = None) -> int:
     # never masking the upgrade's own exit status.
     after = _installed_version_on_disk()
     if before and after and after != before:
-        print(accent(f"claude-swap upgraded: {before} -> {after}"))
+        print(accent(f"{DISTRIBUTION} upgraded: {before} -> {after}"))
     elif before and after:
-        print(f"claude-swap is still at {after}.")
+        print(f"{DISTRIBUTION} is still at {after}.")
 
     if sys.platform == "darwin":
         _restart_menubar_if_rebuilt(before_identity)

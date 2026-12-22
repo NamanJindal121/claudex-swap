@@ -22,8 +22,9 @@ Claudex-Swap reads provider data directly over HTTPS. These are not offline coun
 | `https://api.anthropic.com/api/oauth/profile` | Claude account identity and plan with a bearer credential. |
 | `https://api.anthropic.com/v1/messages` | Claude rate-limit probes can send a fixed test message requesting one output token. These are real model requests and may consume quota. |
 | `https://platform.claude.com/v1/oauth/token` | Refresh eligible Claude OAuth credentials using a refresh token. |
+| `https://pypi.org/pypi/claudex-swap/json` | Look up the newest Claudex-Swap release, about once a day and without account data. In an installation by uv, uv asks the configured package index instead. `cswap config set updates.check false` turns this off. |
 
-Git-based installation contacts GitHub and the configured Python package index for dependencies. Claudex-Swap does not check the upstream PyPI project for updates. Verify the repository and release before installing.
+Installing or upgrading contacts the configured Python package index, and GitHub for a Git-based installation. Verify the package name, or the repository and release, before installing.
 
 ## Provider restrictions
 

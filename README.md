@@ -9,32 +9,38 @@
 
 Monitor usage limits, track reset times, and switch between multiple accounts without juggling logins. Even with one login per service, you can see both without switching.
 
-![Example of cswap list with two Claude Code accounts and one Codex account, showing usage percentages and reset countdowns](assets/claudex-swap-list.png)
+![Example of cswap list with two Claude Code accounts and one Codex account, showing usage percentages and reset countdowns](https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/claudex-swap-list.png)
 
 ## Installation
 
 Claudex-Swap builds on [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol, adding Codex and combined usage views. **Already using the original?** Both install `cswap` and `claude-swap` and share Claude credentials, settings and locks. Do not force an overwrite or run both at once. [Uninstall just the old tool](#uninstall) first.
 
-Requirements: Python 3.12+, Git and [uv](https://docs.astral.sh/uv/). Install release `v0.1.1`:
+Requirements: Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv tool install git+https://github.com/NamanJindal121/claudex-swap.git@v0.1.1
+uv tool install claudex-swap
 ```
 
 <details>
-<summary>pipx or a downloadable wheel</summary>
+<summary>pipx, GitHub or a downloadable wheel</summary>
 
 ```bash
-pipx install git+https://github.com/NamanJindal121/claudex-swap.git@v0.1.1
+pipx install claudex-swap
 ```
 
-Without Git, download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/claudex-swap/releases/tag/v0.1.1). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./claudex_swap-0.1.1-py3-none-any.whl`.
+From GitHub, with Git:
+
+```bash
+uv tool install git+https://github.com/NamanJindal121/claudex-swap.git@v0.2.0
+```
+
+Or download the wheel and `SHA256SUMS` from [GitHub Releases](https://github.com/NamanJindal121/claudex-swap/releases/tag/v0.2.0). Compare the wheel’s SHA-256 digest with the listed value, then run `uv tool install ./claudex_swap-0.2.0-py3-none-any.whl`.
 
 </details>
 
 ### First run
 
-Sign in with the official CLIs first. Register each current login once; skip providers you don’t use or accounts you’ve already registered. Codex requires file storage. **Registration manages real credentials**, including plaintext Codex files. Check [storage, network requests and provider restrictions](SECURITY.md) before use.
+Sign in with the official CLIs first. Register each current login once; skip providers you don’t use or accounts you’ve already registered. Codex requires file storage. **Registration manages real credentials**, including plaintext Codex files. Check [storage, network requests and provider restrictions](https://github.com/NamanJindal121/claudex-swap/blob/main/SECURITY.md) before use.
 
 ```bash
 cswap claude add
@@ -53,17 +59,28 @@ cswap list
 
 ### Updating
 
-Install a newer release by changing the tag in the install command. Existing installations from `v0.1.0` were distributed as `cross-swap`: uninstall that package with `uv tool uninstall cross-swap` (or `pipx uninstall cross-swap`), then install Claudex-Swap. Account stores and the `cswap` command are unchanged; `cross-swap` remains as a compatibility command. For an existing Claudex-Swap installation, use `uv tool install --reinstall` or `pipx install --force`. `cswap upgrade` prints instructions without installing anything. Do not install `claude-swap` from PyPI to update Claudex-Swap.
+```bash
+cswap upgrade
+```
+
+This runs `uv tool upgrade claudex-swap` or `pipx upgrade claudex-swap`; on Windows it prints the command for you to run. Once a day, cswap checks PyPI and tells you when there is a newer release. `cswap config set updates.check false` turns that off.
+
+**Installed from GitHub or a wheel, such as v0.1.1?** Move to PyPI once with `uv tool install --force claudex-swap` or `pipx install --force claudex-swap`. Your accounts and settings stay.
+
+**Still on v0.1.0?** It was called `cross-swap`: run `uv tool uninstall cross-swap` (or `pipx uninstall cross-swap`), then install Claudex-Swap. Your accounts stay, and the `cross-swap` command still works.
+
+Do not install `claude-swap` from PyPI to update Claudex-Swap. That is the original tool.
 
 ### Codex CLI
 
-[Codex setup, commands and limitations](docs/codex.md) · Use a file-backed login and close plain Codex sessions before switching.
+[Codex setup, commands and limitations](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md) · Use a file-backed login and close plain Codex sessions before switching.
 
 ```bash
 cswap codex add --alias personal    # save the current Codex login
 cswap codex login --alias work      # sign in separately
 cswap list                          # Claude accounts and usage, then Codex
 cswap codex switch work             # activate work for the next Codex session
+cswap codex switch --strategy best  # switch to the account with the most quota left
 cswap codex run personal            # run personal separately
 ```
 
@@ -108,7 +125,7 @@ cswap list     # one-off snapshot
 cswap watch    # live view, stays open
 ```
 
-<img src="assets/cswap-list.png" width="760" alt="cswap list on a terminal: a usage bar per window, coloured by severity, with reset times and the active account marked">
+<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/cswap-list.png" width="760" alt="cswap list on a terminal: a usage bar per window, coloured by severity, with reset times and the active account marked">
 
 Or let claudex-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
 
@@ -128,7 +145,7 @@ cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
 ```
 
-Claude Code may pause an open session after an account switch. If you want it to continue on the new account without asking, run `cswap config set claude.disableAccountDialog true` before starting Claude Code. See [Running alongside Claude Code](docs/auto-switch.md#running-alongside-claude-code).
+Claude Code may pause an open session after an account switch. If you want it to continue on the new account without asking, run `cswap config set claude.disableAccountDialog true` before starting Claude Code. See [Running alongside Claude Code](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
 
 <details>
 <summary>Strategies, per-account controls & behavior</summary>
@@ -171,7 +188,7 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 </details>
 
-The exact rules (margins, landing, polling cadence, tier handling) are in [docs/auto-switch.md](docs/auto-switch.md).
+The exact rules (margins, landing, polling cadence, tier handling) are in [docs/auto-switch.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/auto-switch.md).
 
 ### Run multiple accounts at the same time (session mode)
 
@@ -199,7 +216,7 @@ Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP ser
 
 </details>
 
-The exact rules (what is shared and how, Windows, tokens, what waits for a running session) are in [docs/session-mode.md](docs/session-mode.md).
+The exact rules (what is shared and how, Windows, tokens, what waits for a running session) are in [docs/session-mode.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/session-mode.md).
 
 <details>
 <summary>Map accounts to directories — auto-pick per repo</summary>
@@ -222,13 +239,13 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Claude Desktop, a window per account (macOS and Windows, experimental)
 
-`cswap desktop 2` opens a Claude Desktop window for account 2 beside your normal app; each account's window keeps its own sign-in, and you sign in there once. `cswap desktop` lists the windows. Details and limits are in [docs/desktop.md](docs/desktop.md).
+`cswap desktop 2` opens a Claude Desktop window for account 2 beside your normal app; each account's window keeps its own sign-in, and you sign in there once. `cswap desktop` lists the windows. Details and limits are in [docs/desktop.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/desktop.md).
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard, all keyboard-driven: live usage for every Claude and Codex account, switching, and adding, disabling and removing accounts. The auto-switcher in it is for Claude accounts only so far. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
-<img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
+<img src="https://raw.githubusercontent.com/NamanJindal121/claudex-swap/main/assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
 ### Refresh expired tokens
 
@@ -283,7 +300,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 
 - **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message — no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly.
 - **Continuing sessions after switching:** You can keep the same conversation after a `cswap switch` from any terminal. Claude Code may ask before continuing on the new account. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
-- **"This session belongs to another account":** After a switch, Claude Code can stop an open session with this until you answer the dialog, and end background agents running in it. To let open sessions carry on, run `cswap config set claude.disableAccountDialog true`; see [Running alongside Claude Code](docs/auto-switch.md#running-alongside-claude-code).
+- **"This session belongs to another account":** After a switch, Claude Code can stop an open session with this until you answer the dialog, and end background agents running in it. To let open sessions carry on, run `cswap config set claude.disableAccountDialog true`; see [Running alongside Claude Code](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
 
 ## How it works
 
@@ -299,7 +316,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 
 ## Data locations
 
-Claude Code defaults are below. See [Codex storage](docs/codex.md#storage-and-concurrency) for the independent Codex home.
+Claude Code defaults are below. See [Codex storage](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#storage-and-concurrency) for the independent Codex home.
 
 | Platform | Credentials | Config backups |
 |----------|-------------|----------------|
@@ -328,7 +345,7 @@ If several machines share your home directory, run cswap on only one of them at 
 Needs the `menubar` extra (macOS only):
 
 ```bash
-uv tool install '.[menubar]'   # from the claudex-swap checkout
+uv tool install --force 'claudex-swap[menubar]'
 cswap menubar
 ```
 
@@ -343,7 +360,7 @@ cswap menubar --uninstall-service   # stop it and remove the LaunchAgent
 cswap menubar --foreground          # run attached to this terminal, for debugging
 ```
 
-Restart the menu bar after updating. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](docs/menubar.md).
+Restart the menu bar after updating. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/menubar.md).
 
 </details>
 
@@ -440,7 +457,7 @@ Every payload carries a `schemaVersion` (currently `1`); on a handled error stdo
 
 `cswap auto --json` emits an event *stream* instead — one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}` with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`). The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 
-Every optional field (usage age, last-known usage, fetch errors, pace, login expiry, …) is listed in [docs/json-output.md](docs/json-output.md).
+Every optional field (usage age, last-known usage, fetch errors, pace, login expiry, …) is listed in [docs/json-output.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/json-output.md).
 
 ### Add an account from a raw token or API key
 
@@ -471,11 +488,11 @@ A claude.ai session key (`sk-ant-sid...`, the browser's `sessionKey` cookie) is 
 
 ## Documentation
 
-- [docs/auto-switch.md](docs/auto-switch.md) — the exact auto-switch rules: hysteresis margins, landing rules, per-account thresholds and tiers, polling cadence. Read it to find out why it did or didn't switch.
-- [docs/session-mode.md](docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
-- [docs/desktop.md](docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS and Windows: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
-- [docs/json-output.md](docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
-- [docs/menubar.md](docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
+- [docs/auto-switch.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/auto-switch.md) — the exact auto-switch rules: hysteresis margins, landing rules, per-account thresholds and tiers, polling cadence. Read it to find out why it did or didn't switch.
+- [docs/session-mode.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
+- [docs/desktop.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS and Windows: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
+- [docs/json-output.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
+- [docs/menubar.md](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
 
 `cswap --help` and `cswap <command> --help` document every flag.
 
@@ -489,7 +506,7 @@ uv tool uninstall claudex-swap
 pipx uninstall claudex-swap
 ```
 
-When moving from upstream, substitute `claude-swap` for `claudex-swap` in the uninstall command. **Do not run `cswap purge` to uninstall.** It deletes shared Claude backups. Removing only the tool keeps saved logins and settings for a later reinstall. Protect the remaining [Claude files](#data-locations) and [Codex profiles](docs/codex.md#storage-and-concurrency); uninstalling does not revoke credentials.
+When moving from upstream, substitute `claude-swap` for `claudex-swap` in the uninstall command. **Do not run `cswap purge` to uninstall.** It deletes shared Claude backups. Removing only the tool keeps saved logins and settings for a later reinstall. Protect the remaining [Claude files](#data-locations) and [Codex profiles](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#storage-and-concurrency); uninstalling does not revoke credentials.
 
 ## Requirements
 
@@ -498,7 +515,7 @@ When moving from upstream, substitute `claude-swap` for `claudex-swap` in the un
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers running from source, debugging, the tests and what a pull request should look like.
+[CONTRIBUTING.md](https://github.com/NamanJindal121/claudex-swap/blob/main/CONTRIBUTING.md) covers running from source, debugging, the tests and what a pull request should look like.
 
 ## License
 
