@@ -189,10 +189,16 @@ def codex_renewal(store, change):
     path = store.home / "auth.json"
     sent = json.loads(path.read_bytes())["tokens"]
 
+    def switched():
+        try:
+            doc = json.loads(path.read_bytes())
+        except PermissionError:  # Windows: the file is being replaced
+            return False
+        return Login.parse(json.dumps(doc | {"other_sessions": []}).encode()).workspace != sent["account_id"]
+
     def save():
         deadline = time.time() + 5
-        while Login.parse(json.dumps(json.loads(path.read_bytes()) | {"other_sessions": []}).encode()
-                          ).workspace == sent["account_id"] and time.time() < deadline:
+        while not switched() and time.time() < deadline:
             time.sleep(0.01)
         with FileLock(store.home / "auth.lock"), FileLock(store.home / "auth.json.lock"):
             doc = json.loads(path.read_bytes())
