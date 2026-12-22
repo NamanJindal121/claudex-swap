@@ -1077,7 +1077,7 @@ def test_combined_views_and_targeted_actions(store, monkeypatch, capsys):
 def bars(text):
     """Where each bar starts and how wide it is."""
     return [(found.start(), len(found.group())) for line in text.splitlines()
-            if (found := re.search("[━╸─┃]{5,}", line))]
+            if (found := re.search("[━╸─┃┿┽┼]{5,}", line))]
 
 
 @pytest.fixture

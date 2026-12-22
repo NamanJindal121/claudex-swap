@@ -65,6 +65,9 @@ BAR_FILLED = "━"
 BAR_HALF = "╸"
 BAR_EMPTY = "─"
 BAR_TICK = "┃"
+# The pace mark on a filled, a half filled and an empty cell. Each keeps the
+# bar's own line, so the mark never makes the fill look shorter.
+BAR_PACE = ("┿", "┽", "┼")
 
 # Bar width bounds of the TUI card. The CLI rows share the upper one and
 # have a floor of their own (``list_view.ROW_BAR_MIN``).
@@ -186,8 +189,10 @@ def bar_cells(
     stale: bool = False,
     threshold: float | None = None,
     palette: Palette = Palette.DARK,
+    expected: float | None = None,
 ) -> Text:
-    """Just the bar glyphs: severity-coloured fill, track, optional tick."""
+    """Just the bar glyphs: severity-coloured fill, track, optional tick, and an
+    optional grey mark at ``expected`` percent (``pace.expected_pct``)."""
     text = Text()
     if pct is None:
         text.append(BAR_EMPTY * width, style=palette.track)
@@ -199,11 +204,15 @@ def bar_cells(
     tick_at: int | None = None
     if threshold is not None:
         tick_at = min(width - 1, max(0, round(threshold / 100.0 * width)))
+    pace_at = None if expected is None else min(width - 1, int(expected / 100.0 * width))
     color = palette.severity(pct)
     fill_style = f"{color} dim" if stale else color
     for i in range(width):
         if tick_at is not None and i == tick_at:
             text.append(BAR_TICK, style=palette.sev_warn)
+        elif i == pace_at:
+            glyph = BAR_PACE[0 if i < full else 1 if i == full and half else 2]
+            text.append(glyph, style=palette.muted)
         elif i < full:
             text.append(BAR_FILLED, style=fill_style)
         elif i == full and half:

@@ -228,6 +228,7 @@ def usage_row_text(row: UsageRow, layout: BarLayout, *, stale: bool = False) -> 
             stale=stale,
             threshold=switch_line(row.label, layout.threshold, layout.weekly_threshold),
             palette=palette,
+            expected=row.expected,
         )
     )
     text.append(" ")
