@@ -122,12 +122,12 @@ class FakeSwitcher:
         self.calls: list[tuple] = []
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
-        self.desktop_notes: dict[str, str] = {}
+        self.removal_notes: dict[str, str] = {}
 
     # -- surface the TUI consumes ------------------------------------------
 
-    def desktop_removal_note(self, account_num: str) -> str | None:
-        return self.desktop_notes.get(str(account_num))
+    def removal_note(self, account_num: str) -> str | None:
+        return self.removal_notes.get(str(account_num))
 
     def refresh_subscription_plans(self) -> None:
         self.plan_refreshes += 1
@@ -1334,7 +1334,7 @@ class TestDashboard:
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
         )
-        fake.desktop_notes["2"] = "Its Claude Desktop folder (3 MB) is deleted too."
+        fake.removal_notes["2"] = "Its Claude Desktop folder (3 MB) is deleted too."
         app = make_app(fake)
         seen: list[str] = []
         pushed = app.push_screen
@@ -1384,6 +1384,15 @@ class TestDashboard:
                 f"Already using {service}user1@example.com",
                 f"Switched to {service}user2@example.com",
             ]
+
+    @pytest.mark.parametrize("saved", [True, False])
+    async def test_add_menu_says_when_the_current_login_is_saved(self, tmp_path, saved):
+        app = make_app(FakeSwitcher([make_account(1, active=saved)], tmp_path))
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            text = " ".join(str(w.render()) for w in app.screen.query("#menu Static"))
+            assert ("already saved, refreshes the copy" in text) == saved
 
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
