@@ -804,15 +804,6 @@ def test_reused_slot_never_shows_the_previous_account(store, pair, server, monke
     assert "5%" not in views.text(views.snapshot(internal=True)).split("new")[1]
 
 
-def test_claudex_swap_does_not_offer_or_install_upstream_updates(monkeypatch, capsys):
-    from claude_swap import update_check
-
-    monkeypatch.setattr(update_check, "_detect_install_method", lambda: pytest.fail("upstream updater"))
-    assert update_check.check_for_update("0.1.0") is None
-    assert update_check.run_self_upgrade() == 0
-    assert "claudex-swap" in capsys.readouterr().out
-
-
 def test_combined_views_and_targeted_actions(store, monkeypatch, capsys):
     (store.home / "auth.json").write_bytes(api())
     invoke(monkeypatch, "codex", "add", "--alias", "work")

@@ -723,13 +723,13 @@ def framework_build_warning(
 
     if install_method == "uv":
         remedy = (
-            "  From the claudex-swap checkout: uv tool install --managed-python --force '.[menubar]'"
+            "  uv tool install --managed-python --force 'claudex-swap[menubar]'"
         )
     elif install_method == "pipx":
         remedy = (
             "  Reinstall against a non-framework interpreter, e.g. one from "
             "`uv python install 3.13`:\n"
-            "  From the claudex-swap checkout: pipx install --force --python <that python> '.[menubar]'"
+            "  pipx install --force --python <that python> 'claudex-swap[menubar]'"
         )
     else:
         remedy = (
@@ -756,7 +756,7 @@ def run(switcher) -> int:
         # error type the CLI already renders cleanly instead of a traceback.
         raise ClaudeSwitchError(
             "Menu bar mode requires 'rumps'. "
-            "From the claudex-swap checkout, run: pip install '.[menubar]'"
+            "Install with: pip install 'claudex-swap[menubar]'"
         ) from e
 
     from claude_swap import app_bundle

@@ -1,0 +1,58 @@
+name: Publish to PyPI
+
+# Uploads a GitHub release's own files, so both places serve the same ones.
+# PyPI accepts a version only once.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+# Each action is pinned to a commit, because a tag or a branch can be moved to
+# other code. The comment beside a pin names the release it is.
+
+jobs:
+  files:
+    name: Check the release files
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download them and compare their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download "$TAG"
+          mkdir dist
+          mv "claudex_swap-${TAG#v}-py3-none-any.whl" "claudex_swap-${TAG#v}.tar.gz" dist/
+          cd dist
+          sha256sum --check --strict ../SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Upload them to PyPI
+    needs: files
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/claudex-swap/
+    # PyPI trusts this workflow in this environment, so no token is stored. Only
+    # this job can prove to PyPI that it is this workflow, and it runs nothing else.
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
