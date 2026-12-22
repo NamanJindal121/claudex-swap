@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# A new commit on a pull request cancels the run of the one before it. Every
+# other run has a group of its own, so nothing cancels it.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
@@ -21,16 +27,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The oldest supported Python on every system.
+          # The oldest supported Python on every system, and the newer ones on
+          # Linux. macOS has its own job below.
           - { os: Linux, runner: ubuntu-latest, python: '3.12' }
           - { os: Windows, runner: windows-latest, python: '3.12' }
-          - { os: macOS, runner: macos-latest, python: '3.12' }
-          # The newer ones on Linux, and the newest on macOS too, where the
-          # Keychain, menu bar and Claude Desktop code runs.
           - { os: Linux, runner: ubuntu-latest, python: '3.13' }
           - { os: Linux, runner: ubuntu-latest, python: '3.14' }
           - { os: Linux, runner: ubuntu-latest, python: '3.15' }
-          - { os: macOS, runner: macos-latest, python: '3.15' }
 
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +56,10 @@ jobs:
           uv run --locked cswap codex switch --help
 
       - name: Run tests
-        # The whole suite on every entry, never a selection per system: a test
-        # left out of one system's run can fail there while every job stays
-        # green. On macOS that includes the tests against a real Keychain, on
-        # Windows the Textual TUI ones.
+        # The whole suite on every system, never a selection: a test left out
+        # of one system's run can fail there while every job stays green. On
+        # macOS that includes the tests against a real Keychain, on Windows
+        # the Textual TUI ones.
         #
         # faulthandler dumps every thread's stack past the budget, the only
         # clue when a `security` call blocks on an invisible SecurityAgent
@@ -67,3 +70,35 @@ jobs:
         # that holds under either ordering. Off macOS both cost nothing.
         timeout-minutes: 15
         run: uv run pytest -o faulthandler_timeout=600
+
+  macos:
+    # The oldest and the newest Python in one job, because every macOS job waits
+    # for a Mac of its own, and GitHub cancels it when none is free for long.
+    # Not after a push to main: the pull request ran it already. It can be
+    # started by hand for any branch.
+    name: macOS, Python 3.12 and 3.15
+    if: github.event_name != 'push'
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Python 3.12
+        env: { UV_PYTHON: '3.12' }
+        timeout-minutes: 15
+        run: &checks |
+          uv sync --locked
+          uv run --locked cswap --version
+          uv run --locked cross-swap --version
+          uv run --locked cswap codex switch --help
+          uv run pytest -o faulthandler_timeout=600
+
+      - name: Python 3.15
+        # Also after a failure on 3.12, so that one doesn't hide the other.
+        if: ${{ !cancelled() }}
+        env: { UV_PYTHON: '3.15' }
+        timeout-minutes: 15
+        run: *checks
