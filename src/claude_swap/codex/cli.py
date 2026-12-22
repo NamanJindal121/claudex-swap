@@ -75,6 +75,10 @@ def _parser(prog: str) -> argparse.ArgumentParser:
                 help="restart a running Codex server (may interrupt active sessions)",
             )
         command.add_argument("--json", action="store_true")
+        if name == "list":
+            command.add_argument("--usable-first", action="store_true",
+                                 help="accounts usable now first, then those at a limit, soonest usable first")
+            command.add_argument("--token-status", action="store_true", help="show each login's token state")
     alias = commands.add_parser("alias", aliases=["rename"], help="set or clear a short name")
     alias.add_argument("account", nargs="?")
     alias.add_argument("name", nargs="?")
@@ -99,8 +103,14 @@ def main(argv: list[str], prog: str) -> None:
     store = Store()
     try:
         if verb in ("list", "ls", "status"):
-            view = snapshot(status=verb == "status", internal=not as_json)
-            print(json.dumps(view, indent=2) if as_json else text(view, status=verb == "status"))
+            status = verb == "status"
+            usable_first = not status and args.usable_first
+            token_status = not status and args.token_status
+            if token_status and as_json:
+                parser.error("--token-status cannot be combined with --json")
+            view = snapshot(status=status, internal=not as_json, usable_first=usable_first)
+            print(json.dumps(view, indent=2) if as_json else text(
+                view, status=status, usable_first=usable_first, token_status=token_status))
             if view.get("error"):
                 sys.exit(1)
             return

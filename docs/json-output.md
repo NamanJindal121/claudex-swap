@@ -21,6 +21,9 @@ When there is a Codex account index, `list --json` and `status --json` retain al
 | `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage.state` is not `ok` but an earlier check succeeded | The last numbers and their age. `lastGoodUsage` has the `windows` and `scoped` of `usage`, without a `state`. |
 | `usageError` | `usage.state` is `unavailable` or `rate limited` and the request failed | The failure by kind, e.g. `http-429`, `timeout`, `bad-response`. The login states (`login expired`, `sign in again`, `API key`) are their own reason. |
 | `usageRetryAt` | with `usageError` | Calls before this time repeat the answer without a new request. |
+| `usableAt` | the account is at a limit (`list` rows only) | ISO-8601: when it can be used again, the reset of its last full window. Every entry of `windows` counts; `scoped` ones do not. Judged on the last reading if it is at most five minutes old. |
+
+`--usable-first` orders the rows as it does [for Claude](#optional-row-fields).
 
 `cswap codex switch --json` never prompts. If a server is running, `daemonRestarted` indicates whether the explicit `--restart-daemon` option restarted it. `list` and `status` may include a `warning` when a daemon appears older than the disk login.
 

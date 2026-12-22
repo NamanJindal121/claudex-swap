@@ -38,6 +38,8 @@ from .store import Account, Store
 REUSE_S = 60  # how long the dashboard shows a reading before asking again
 _REFUSED_WAIT_S = 60  # before asking again with a login the server refused
 _FAILURES = {"http-429": "rate limited"}  # any other failed request is "unavailable"
+_CHECK_FAILED = ("unavailable", *_FAILURES.values())
+ALL_WINDOWS = ("all",)  # for oauth's functions: judge every window ``limits`` returns
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -172,6 +174,31 @@ def _plan_label(plan: str) -> str:
     return plan.replace("_", " ").title()
 
 
+def limits(row: dict) -> dict | None:
+    """The main limits in Claude's shape, or None when they can't be judged: the
+    login needs a new sign-in, or the reading is too old to act on. Every main
+    window counts, whatever its length. Named extra limits don't."""
+    if row["usage"]["state"] not in ("ok", *_CHECK_FAILED):
+        return None
+    reading = row["entry"].decision_value()
+    if not isinstance(reading, dict):
+        return None
+    windows = _measurement({"windows": reading["windows"]})
+    return {**windows, "scoped": windows.get("other_windows", [])}
+
+
+def availability(row: dict) -> oauth.Availability:
+    return oauth.account_availability(limits(row), time.time(), ALL_WINDOWS)
+
+
+def _by_availability(rows: list[dict]) -> list[dict]:
+    """``rows`` in the order of Claude's ``--usable-first``."""
+    from claude_swap.switcher import _usable_first
+
+    judged = {row["number"]: availability(row) for row in rows}
+    return [row for _, row in _usable_first([(row["number"], row) for row in rows], judged)]
+
+
 def _json_fields(state: str, entry: UsageEntry) -> dict:
     """Plan, age and failure, under the names Claude's rows use."""
     fields = {}
@@ -186,7 +213,7 @@ def _json_fields(state: str, entry: UsageEntry) -> dict:
             fields |= {"lastGoodUsage": _limits(reading),
                        "lastGoodFetchedAt": age["usageFetchedAt"],
                        "lastGoodAgeSeconds": age["usageAgeSeconds"]}
-    if state in ("unavailable", "rate limited"):  # a login state is its own reason
+    if state in _CHECK_FAILED:  # a login state is its own reason
         fields |= usage_failure_fields("unavailable", entry.last_error, entry.backoff_until)
     return fields
 
@@ -216,7 +243,8 @@ def account_info(account: Account) -> dict:
             "disabled": account.disabled, "label": account.label}
 
 
-def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False) -> dict:
+def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False,
+             usable_first: bool = False) -> dict:
     store = Store()
     result = {"schemaVersion": 1, "activeAccountNumber": None, "accounts": []}
     if not store.index.exists():
@@ -261,7 +289,7 @@ def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False
                 result["error"] = "Live Codex login not managed. Run 'cswap codex add'."
     except (ClaudeSwitchError, OSError):
         result["error"] = "Cannot read Codex accounts. Check the store and retry."
-        return _finish(result, internal)
+        return _finish(result, internal, status)
     if result["activeAccountNumber"] and daemon.may_be_stale():
         result["warning"] = daemon.NOTE
     if pending:
@@ -269,15 +297,36 @@ def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False
             _ask(pending, cache, identities)
         except (ClaudeSwitchError, OSError):
             result["error"] = "Cannot save Codex usage. Check the store and retry."
-    return _finish(result, internal)
+    if usable_first:
+        result["accounts"] = _by_availability(result["accounts"])
+    return _finish(result, internal, status)
 
 
-def _finish(result: dict, internal: bool) -> dict:
+def _finish(result: dict, internal: bool, status: bool) -> dict:
     if not internal:
         for row in result["accounts"]:
+            if not status and (usable_at := availability(row).resets_at):
+                row["usableAt"] = usable_at
             del row["uid"]
             row |= _json_fields(row["usage"]["state"], row.pop("entry"))
     return result
+
+
+def _token_status(store: Store, row: dict) -> str | None:
+    """The state of one ChatGPT login, worded as Claude's ``--token-status``."""
+    try:
+        login = Login.read(store.home if row["active"] else store.profile(row["uid"]))
+    except (ClaudeSwitchError, OSError):
+        return None
+    if not login or login.uid != row["uid"] or not login.access:
+        return None
+    source = "live login" if row["active"] else "saved login"
+    refresh = "yes" if json.loads(login.raw)["tokens"].get("refresh_token") else "no"
+    if login.expires is None:
+        return f"{source}: unknown expiry, refresh token {refresh}"
+    state = "expired" if login.expired else "fresh"
+    countdown, clock = oauth.format_reset(datetime.fromtimestamp(login.expires, UTC).isoformat())
+    return f"{source}: {state}, refresh token {refresh}, expires {clock} in {countdown}"
 
 
 def _duration(seconds: int) -> str:
@@ -344,9 +393,10 @@ def card(row: dict) -> AccountSnapshot:
     )
 
 
-def text(view: dict, *, status: bool = False) -> str:
+def text(view: dict, *, status: bool = False, usable_first: bool = False,
+         token_status: bool = False) -> str:
     from claude_swap.switcher import (
-        _usage_entry_lines, account_heading, fit_usage_layout, status_heading,
+        _usable_in, _usage_entry_lines, account_heading, fit_usage_layout, status_heading,
     )
 
     lines = [printer.bolded("Codex")]
@@ -368,7 +418,7 @@ def text(view: dict, *, status: bool = False) -> str:
     emails = [acc.email for acc in cards]
     if not status:
         lines.append(printer.bolded("Accounts:"))
-    for index, acc in enumerate(cards):
+    for index, (row, acc) in enumerate(zip(view["accounts"], cards)):
         if index:
             lines.append("")
         tag = acc.org_name if org_tag_shown(mode, acc.email, emails) else None
@@ -382,7 +432,10 @@ def text(view: dict, *, status: bool = False) -> str:
                 acc.number, acc.email, alias=acc.alias, active=acc.is_active,
                 disabled=acc.disabled, tag=tag, plan=acc.subscription_plan,
                 now=time.time(), layout=layout,
+                usable_in=_usable_in(availability(row), time.time()) if usable_first else None,
             ))
         for line in _usage_entry_lines(acc.usage, account_num=acc.number, layout=layout):
             lines.append(" " * indent + line)
+        if token_status and (line := _token_status(Store(), row)):
+            lines.append(f"{' ' * indent}{printer.dimmed('•')} {printer.muted(line)}")
     return "\n".join(lines)

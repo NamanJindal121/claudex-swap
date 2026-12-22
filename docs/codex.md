@@ -30,6 +30,8 @@ Slots and aliases are local to each provider. Use a number, alias, or exact emai
 
 | Command | Effect |
 |---|---|
+| `cswap codex list --usable-first` | List accounts you can use now first, then those at a limit, soonest usable first. Works like Claude's option. |
+| `cswap codex list --token-status` | Add the state of each ChatGPT login's token: fresh or expired, and until when. |
 | `cswap codex switch` | Rotate to the next enabled Codex login. |
 | `cswap switch --provider codex 2` | Same as `cswap codex switch 2`. An explicit target can be disabled. |
 | `cswap codex disable 2` / `enable 2` | Skip or include that slot during manual rotation. |

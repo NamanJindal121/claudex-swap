@@ -2588,10 +2588,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     combined = (args.list or args.status) and provider is None and codex.configured()
     if combined:
         from concurrent.futures import ThreadPoolExecutor
+        from functools import partial
 
+        codex_text = partial(codex_cli.text, status=args.status, usable_first=args.usable_first,
+                             token_status=args.token_status)
         # Do not make the Claude view wait for a Codex quota request.
         pool = ThreadPoolExecutor(max_workers=1)
-        codex_view = pool.submit(codex_cli.snapshot, status=args.status, internal=not args.json)
+        codex_view = pool.submit(codex_cli.snapshot, status=args.status, internal=not args.json,
+                                 usable_first=args.usable_first)
         pool.shutdown(wait=False)
         if not args.json:
             print(bolded("Claude Code"))
@@ -2727,7 +2731,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         else:
             error(f"Error: {e}")
             if combined:
-                print("\n" + codex_cli.text(codex_view.result(), status=args.status))
+                print("\n" + codex_text(codex_view.result()))
         sys.exit(1)
     except KeyboardInterrupt:
         # Route the cancellation note to stderr in JSON mode so stdout stays
@@ -2743,7 +2747,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         if args.json and payload is not None:
             payload = {**payload, "codex": view}
         else:
-            print("\n" + codex_cli.text(view, status=args.status))
+            print("\n" + codex_text(view))
     if args.json and payload is not None:
         print(json.dumps(payload, indent=2))
 

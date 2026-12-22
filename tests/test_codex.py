@@ -9,6 +9,7 @@ import sys
 import time
 import types
 import urllib.error
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -480,6 +481,59 @@ def test_refused_login_waits_until_it_is_replaced(store, server):
     assert states() == ["ok"]
 
 
+def used(*percents, reset=None, seconds=(18000, 604800), **extra):
+    return {"state": "ok", "windows": [
+        {"usedPercent": percent, "seconds": length, "resetAt": reset}
+        for percent, length in zip(percents, seconds)], **extra}
+
+
+@pytest.fixture
+def usage(store, monkeypatch):
+    """Saves one login per name, the first one live, each with the given usage."""
+    def setup(**readings):
+        for name in readings:
+            if not store.index.exists():
+                (store.home / "auth.json").write_bytes(chat(name))
+                store.add(name)
+            else:
+                signin(monkeypatch, store, chat(name), name)
+        monkeypatch.setattr(views, "fetch_usage", lambda login: readings[login.workspace])
+    return setup
+
+
+def test_usable_first_orders_like_claude(store, usage, monkeypatch, capsys):
+    soon, late = int(time.time()) + 1830, int(time.time()) + 90000
+    full = {"name": "extra", "usedPercent": 100, "seconds": 18000, "resetAt": late}
+    usage(unknown={"state": "unavailable"}, endless=used(100), late=used(100, 100, reset=late),
+          monthly=used(100, reset=soon, seconds=(2592000,)), free=used(99, 20, scoped=[full]))
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "list", "--usable-first", "--json")
+    rows = json.loads(capsys.readouterr().out)["accounts"]
+    assert [row["alias"] for row in rows] == ["free", "monthly", "late", "endless", "unknown"]
+    assert [datetime.fromisoformat(row["usableAt"]).timestamp() if "usableAt" in row else None
+            for row in rows] == [None, soon, late, None, None]
+    invoke(monkeypatch, "codex", "list", "--usable-first")
+    heads = [line for line in capsys.readouterr().out.splitlines() if "same@example.test" in line]
+    assert ["usable in" in line for line in heads] == [False, True, True, False, False]
+    assert "usable in 30m" in heads[1]
+    invoke(monkeypatch, "codex", "list")
+    assert "usable in" not in capsys.readouterr().out
+
+
+def test_token_status_names_each_login_without_its_token(store, pair, server, monkeypatch, capsys):
+    signin(monkeypatch, store, api(), "key")
+    server.error = 500, {}
+    (store.profile(pair[1].uid) / "auth.json").write_bytes(chat("two", refresh="", expires=0))
+    capsys.readouterr()
+    invoke(monkeypatch, "codex", "list", "--token-status")
+    lines = [line for line in capsys.readouterr().out.splitlines() if "login:" in line]
+    assert len(lines) == 2 and "secret" not in str(lines) and "signature" not in str(lines)
+    assert "live login: fresh, refresh token yes, expires" in lines[0] and "in 14m" in lines[0]
+    assert "saved login: expired, refresh token no" in lines[1]
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, "codex", "list", "--token-status", "--json")
+
+
 def test_reused_slot_never_shows_the_previous_account(store, pair, server, monkeypatch):
     assert states() == ["ok", "ok"]
 
@@ -522,6 +576,10 @@ def test_combined_views_and_targeted_actions(store, monkeypatch, capsys):
         output = capsys.readouterr().out
         assert output.index("Claude Code") < output.index("Codex") < output.index("work")
         assert ("home" in output) == (cmd == "list")
+        if cmd == "list":
+            invoke(monkeypatch, "list", "--usable-first", "--token-status")
+            fake.list_accounts.assert_called_with(show_token_status=True, json_output=False, usable_first=True)
+            assert "home" in capsys.readouterr().out
         assert "test-only" not in output
         invoke(monkeypatch, cmd, "--json")
         payload = json.loads(capsys.readouterr().out)
