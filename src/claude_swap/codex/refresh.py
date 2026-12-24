@@ -34,10 +34,11 @@ NO_MATCH = "it doesn't match this account, sign in again"
 
 
 class Unsaved(CodexError):
-    """The login was renewed, but couldn't replace the saved one. ``note`` says what's next."""
+    """The login was renewed, but couldn't replace the saved one. ``note`` says what's
+    next in a few words for a list, and ``help`` in full."""
 
-    def __init__(self, note: str) -> None:
-        super().__init__(f"The renewed Codex login is not saved: {note}.")
+    def __init__(self, note: str, help: str = "") -> None:
+        super().__init__(f"The renewed Codex login is not saved{'. ' + help if help else ': ' + note + '.'}")
         self.note = note
 
 
