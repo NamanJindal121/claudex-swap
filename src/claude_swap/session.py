@@ -1275,12 +1275,23 @@ class SessionManager:
                         f"the next run adopts it automatically."
                     )
                 raise SessionError(
-                    f"Account-{account_num}'s refreshed credential could "
-                    f"neither be stored nor stashed, so the backup holds a "
-                    f"spent grant and the successor is gone. Fix the storage "
-                    f"failure first; retrying before that spends nothing but "
-                    f"earns a strike. If the slot strikes, log in again and "
-                    f"re-add it: cswap --add-account --slot {account_num}"
+                    f"Account-{account_num} ({email}): the renewed login could "
+                    "neither be stored nor stashed, and the stored one is used "
+                    "up, so no session can start. The session profile was left "
+                    "as it is. Fix the storage failure first: check the disk "
+                    "space and file permissions, or unlock the keychain. Then "
+                    f"sign in again with: cswap login {account_num}"
+                )
+            if outcome.error == "login-unsaved":
+                # An earlier refresh used up the stored login. Its successor is
+                # stashed, and the gate could not write it back just now. The
+                # next run's gate tries that again, so no sign-in is needed.
+                raise SessionError(
+                    f"Account-{account_num} ({email}): its renewed login could "
+                    "not be saved, and the stored one is used up, so no session "
+                    "can start yet. The renewed login is kept, and the session "
+                    "profile was left as it is. Check the disk space and file "
+                    "permissions, or unlock the keychain, then run this again."
                 )
             if outcome.error == "invalid_grant":
                 # The token endpoint refused the stored login, and the gate

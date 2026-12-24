@@ -13,6 +13,7 @@ import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -838,6 +839,43 @@ class TestBootstrap:
 
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / "keep.txt").read_text() == "the profile's own file"
+
+    def test_a_renewed_login_that_cannot_be_saved_stops_the_run(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+        monkeypatch,
+    ):
+        """The renewed login is stashed and the stored one is used up. While
+        the stash can't be written back, a session would start with the used-up
+        login. Once it can, the same command works without a new sign-in."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / "keep.txt").write_text("the profile's own file")
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                seeded_switcher._store, "_write_account_credentials",
+                Mock(side_effect=OSError(28, "No space left on device")),
+            )
+            with pytest.raises(SessionError, match="stashed — please retry"):
+                manager.setup_session("2", share=False)
+            stashed = seeded_switcher.list_unclaimed_credentials()
+            assert len(stashed) == 1
+            for _ in range(2):
+                with pytest.raises(SessionError) as exc:
+                    manager.setup_session("2", share=False)
+                message = str(exc.value)
+                assert "renewed login could not be saved" in message
+                assert "disk space and file permissions" in message
+                assert "cswap login" not in message  # none is needed
+            assert seeded_switcher.list_unclaimed_credentials() == stashed
+        assert [p.name for p in session_dir.iterdir()] == ["keep.txt"]
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+        assert token_endpoint.posted == ["stored-refresh"]
+        assert seeded_switcher.list_unclaimed_credentials() == {}
 
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
@@ -6290,6 +6328,7 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         msg = str(exc.value)
         assert "neither be stored nor stashed" in msg
         assert "Fix the storage failure" in msg
+        assert msg.endswith("sign in again with: cswap login 2")
         assert "the successor is stashed" not in msg, (
             "promised a stash that never happened"
         )

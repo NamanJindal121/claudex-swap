@@ -24,7 +24,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, is_link, replace_with_retry
 from claude_swap.locking import FileLock
 from claude_swap.models import normalize_account_priority, normalize_account_threshold
@@ -577,9 +577,13 @@ class Store:
         try:
             atomic_write_bytes(self.profile(login.uid) / "auth.json", new.raw, follow_symlinks=False)
         except OSError:
-            if not self._last_renewal(login).get("renewed"):
-                raise  # it couldn't be kept either
-            raise refresh.Unsaved("cswap will try again") from None
+            if self.is_unsaved(login):
+                raise refresh.Unsaved("cswap will try again", "It is kept for the next try. Check the disk "
+                                      "space and file permissions, then run this again.") from None
+            # It couldn't be kept either, and the saved one is spent.
+            number = next((a.number for a in self.accounts if a.uid == login.uid), "<slot>")
+            raise refresh.Unsaved("sign in again once the disk is writable", "Check the disk space and file "
+                                  f"permissions. {sign_in_again([number])}") from None
         with suppress(OSError):
             # If the new login is refused too, renewing it on every check won't help.
             self._note_renewal(new, retryAt=time.time() + 3600)
@@ -645,6 +649,12 @@ class Store:
             if prompt:
                 args = [*args[:-1], "--", *prompt]
         with self.locked():
+            seen = Login.read(self.profile(self.resolve(target).uid))
+        if seen and seen.renewal_due:
+            # Codex would renew it as soon as it starts, and only say that it failed.
+            with suppress(refresh.DeadLogin, LockError):
+                self.renew(seen)
+        with self.locked():
             account = self.resolve(target)
             profile = self.profile(account.uid)
             self._idle(account.uid)
@@ -655,6 +665,10 @@ class Store:
                 login = self._saved(account.uid)
             if not login or login.uid != account.uid:
                 raise CodexError("Missing or mismatched login. Sign in again.")
+            if self.is_dead(login):  # this exact login, not one that was saved since
+                raise CodexError(f"Account-{account.number} ({account.label}): the token endpoint refused the "
+                                 "saved login, so no session can start from it. The session profile was left "
+                                 f"as it is. Sign in again with: cswap codex login {account.number}")
             _seed_config(self.home, profile)
             pid_file = profile / "run.pid"
             entry = running.enter(pid_file, os.getpid(), starting=True)
