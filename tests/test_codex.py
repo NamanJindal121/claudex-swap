@@ -18,7 +18,7 @@ from unittest.mock import Mock
 import pytest
 
 from claude_swap import cli
-from claude_swap.codex import CodexError, refresh, views
+from claude_swap.codex import CodexError, refresh, running, views
 from claude_swap.codex.auth import Login
 from claude_swap.codex.store import Store
 from claude_swap.exceptions import ClaudeSwitchError, LockError
@@ -400,6 +400,11 @@ def test_login_in_wrong_workspace_leaves_original_intact(store, pair, monkeypatc
     assert b"replaced" in Login.read(profile).raw
 
 
+def fake_codex(monkeypatch, popen):
+    """Start ``popen`` instead of Codex. The message about an open session still runs ``ps``."""
+    monkeypatch.setattr("claude_swap.codex.store.subprocess", types.SimpleNamespace(Popen=popen))
+
+
 def test_isolated_run_cannot_be_switched_or_removed(store, pair, monkeypatch):
     profile = store.profile(pair[1].uid)
     monkeypatch.setenv("OPENAI_API_KEY", "override")
@@ -417,7 +422,7 @@ def test_isolated_run_cannot_be_switched_or_removed(store, pair, monkeypatch):
         def wait(self):
             for operation in [lambda: Store().switch("2"), lambda: Store().edit("2", "remove"),
                               lambda: Store().run("2", [])]:
-                with pytest.raises(CodexError, match="running"):
+                with pytest.raises(CodexError, match="is open in `cswap codex run`"):
                     operation()
             (profile / "auth.json").write_bytes(refreshed)
             return 42
@@ -425,7 +430,7 @@ def test_isolated_run_cannot_be_switched_or_removed(store, pair, monkeypatch):
         def poll(self):
             return 42
 
-    monkeypatch.setattr(subprocess, "Popen", Child)
+    fake_codex(monkeypatch, Child)
     assert store.run("2", ["exec", "--json"]) == 42
     assert Login.read(store.home) == before
     assert not (profile / "run.pid").exists()
@@ -1322,7 +1327,7 @@ def test_failed_login_index_update_preserves_old_credentials(store, pair, monkey
 def test_run_releases_stale_pid_and_copies_only_safe_settings(store, pair, monkeypatch):
     profile = store.profile(pair[1].uid)
     (profile / "run.pid").write_text("12345")
-    monkeypatch.setattr("claude_swap.codex.store.is_pid_alive", lambda pid: False)
+    monkeypatch.setattr("claude_swap.codex.running.is_pid_alive", lambda pid: False)
     (store.home / "config.toml").write_text('model = "custom"\n[mcp_servers.private]\nsecret = "hidden"\n')
     child = Mock(pid=12346)
     child.wait.return_value = child.poll.return_value = 0
@@ -1331,6 +1336,143 @@ def test_run_releases_stale_pid_and_copies_only_safe_settings(store, pair, monke
     profile_config = (profile / "config.toml").read_text()
     assert "custom" in profile_config and "hidden" not in profile_config
     assert not (profile / "run.pid").exists()
+
+
+@pytest.fixture
+def other_process():
+    child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    yield child
+    child.kill()
+    child.communicate()
+
+
+def test_open_session_is_described_until_it_ends(store, pair, monkeypatch, tmp_path, other_process):
+    profile = store.profile(pair[1].uid)
+    monkeypatch.chdir(tmp_path)
+    running.enter(profile / "run.pid", other_process.pid)
+    day = "2020-01-01T00:00:00Z"
+    names = [{"id": "a", "thread_name": "older", "updated_at": day}]
+    index = profile / "session_index.jsonl"
+    index.write_text(json.dumps(names[0]) + "\n")
+    with pytest.raises(CodexError) as refused:
+        store.switch("office")
+    first, second = str(refused.value).split("\n")
+    assert first == (f"Account-2 (office) is open in `cswap codex run` (PID {other_process.pid}). "
+                     "Exit that session first, then retry.")
+    assert f"PID {other_process.pid}" in second and tmp_path.name in second and "started " in second
+    assert "older" not in second  # a name from before this session
+    names.append({"id": "b", "thread_name": "Fix the parser", "updated_at": "2999-01-01T00:00:00.123456789Z"})
+    index.write_text("".join(json.dumps(name) + "\n" for name in names))
+    with pytest.raises(CodexError, match='"Fix the parser"'):
+        store.switch("office")
+    other_process.kill()
+    other_process.communicate()
+    assert store.switch("office").uid == pair[1].uid
+
+
+def test_reused_process_number_does_not_block(store, pair, other_process):
+    file = store.profile(pair[1].uid) / "run.pid"
+    entry = running.enter(file, other_process.pid)
+    assert entry["start"] and store.is_running(pair[1].uid)
+    file.write_text(json.dumps(entry | {"start": entry["start"] - 1000}))
+    assert not store.is_running(pair[1].uid) and not file.exists()
+    assert store.switch("office").uid == pair[1].uid
+
+
+@pytest.mark.parametrize("platform, started, same", [
+    ("darwin", 1000, True), ("darwin", 1119, True), ("darwin", 1121, False), ("darwin", 500, True),
+    ("darwin", None, None), ("linux", 1000, True), ("linux", 1001, False), ("linux", None, None),
+])
+def test_process_is_compared_by_its_start(monkeypatch, platform, started, same):
+    monkeypatch.setattr(running.sys, "platform", platform)
+    clock, ticks = (started, None) if platform == "darwin" else (5, started and str(started))
+    monkeypatch.setattr(running, "process_started_at", lambda pid: clock)
+    monkeypatch.setattr(running, "process_start_ticks", lambda pid: ticks)
+    assert running._same_process(77, 1000) is same
+
+
+@pytest.mark.parametrize("content", ["0", "", "{", "[1]", "{}", "null", "true", '{"pid": 0}', '{"pid": 99999999999}',
+                                     "own", "own, start unknown", "killed while starting"])
+def test_account_stays_blocked_while_in_doubt(store, pair, monkeypatch, content):
+    file = store.profile(pair[1].uid) / "run.pid"
+    if content == "own":  # as cswap 0.4.0 wrote it
+        content = str(os.getpid())
+    elif content == "own, start unknown":
+        content = json.dumps({"pid": os.getpid(), "start": None})
+    elif content == "killed while starting":
+        content = json.dumps(running.enter(file, os.getpid(), starting=True) | {"start": 1})
+    file.write_text(content)
+    fake_codex(monkeypatch, start := Mock(side_effect=AssertionError))
+    for action in (lambda: store.switch("office"), lambda: store.run("office", []),
+                   lambda: store.edit("office", "remove")):
+        with pytest.raises(CodexError, match="may still be open") as refused:
+            action()
+        first = str(refused.value).split("\n")[0]
+        assert "If there is none, delete " in first and first.endswith("run.pid")
+    assert file.read_text() == content and not start.called
+    file.unlink()
+    assert store.switch("office").uid == pair[1].uid
+
+
+def test_switch_during_the_start_waits_and_is_refused(store, pair, monkeypatch, other_process):
+    popen, starting, waiting, refused = Mock(return_value=other_process), threading.Event(), threading.Event(), []
+
+    def start(*args, **kwargs):
+        starting.set()
+        assert waiting.wait(10)
+        time.sleep(0.3)
+        assert not refused  # it waits for the lock and sees no half-written file
+        return popen()
+
+    def switch():
+        assert starting.wait(10)
+        waiting.set()
+        try:
+            Store().switch("office")
+        except CodexError as exc:
+            refused.append(str(exc))
+        finally:
+            other_process.kill()
+
+    fake_codex(monkeypatch, start)
+    thread = threading.Thread(target=switch)
+    thread.start()
+    store.run("office", [])
+    thread.join(10)
+    assert len(refused) == 1 and f"(PID {other_process.pid})" in refused[0]
+    assert Login.read(store.home).uid == pair[0].uid and not store.is_running(pair[1].uid)
+
+
+def test_session_that_could_not_be_entered_still_blocks(store, pair, monkeypatch):
+    file = store.profile(pair[1].uid) / "run.pid"
+    child = Mock(pid=12346)
+
+    def wait():
+        with pytest.raises(CodexError, match=rf"is open in .*PID {os.getpid()}"):
+            Store().switch("office")
+        return 0
+
+    child.wait.side_effect, child.poll.return_value = wait, 0
+    write = running.atomic_write_text
+
+    def full(path, text, **kwargs):
+        if '"pid": 12346' in text:
+            raise OSError(28, "No space left on device")
+        write(path, text, **kwargs)
+
+    monkeypatch.setattr(running, "atomic_write_text", full)
+    fake_codex(monkeypatch, Mock(return_value=child))
+    assert store.run("office", []) == 0
+    assert child.wait.called and not file.exists()
+
+
+def test_interrupted_start_keeps_the_account_blocked(store, pair, monkeypatch):
+    fake_codex(monkeypatch, Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        store.run("office", [])
+    monkeypatch.setattr(running, "is_pid_alive", lambda pid: False)  # cswap has ended
+    with pytest.raises(CodexError, match="may still be open.*delete .*run.pid"):
+        store.run("office", [])
 
 
 def test_failed_codex_login_never_activates_or_leaves_scratch_files(store, pair, monkeypatch):
