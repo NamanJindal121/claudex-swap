@@ -30,7 +30,7 @@ from claude_swap.locking import FileLock
 from claude_swap.models import normalize_account_priority, normalize_account_threshold
 from claude_swap.process_detection import is_pid_alive
 
-from . import CodexError, codex_home, refresh
+from . import CodexError, codex_home, refresh, running
 from .auth import Login, check_storage, read_config
 
 # How long a switch waits for a renewal that Codex may have started. It usually takes
@@ -183,7 +183,7 @@ class Store:
             for uid in sorted({uid for uid in uids if uid is not None}):
                 profile = self.profile(uid)
                 _private_dir(profile)
-                self._idle(profile)
+                self._idle(uid)
                 stack.enter_context(_auth_locks(profile))
             yield
 
@@ -214,7 +214,7 @@ class Store:
         account = next((a for a in self.accounts if a.uid == login.uid), None)
         profile = self.profile(login.uid)
         _private_dir(profile)
-        self._idle(profile)
+        self._idle(login.uid)
         with _auth_locks(profile):
             return self._save_login(profile, account, login, alias, live=live)
 
@@ -285,21 +285,16 @@ class Store:
                     raise CodexError("Already saved. Use 'cswap codex login <slot>' to replace it.")
                 return self._register(login, alias, live=False)
 
-    def _idle(self, profile: Path) -> None:
-        pid_file = profile / "run.pid"
-        if pid_file.exists():
-            pid = _read_json(pid_file)
-            if not isinstance(pid, int) or pid < 2 or is_pid_alive(pid):
-                raise CodexError("This Codex account is running. Close that session first.")
-            pid_file.unlink()
+    def _idle(self, uid: str) -> None:
+        """Refuse if a ``run`` session is using this account, or may be."""
+        if session := running.find(self.profile(uid) / "run.pid"):
+            account = next((a for a in self.accounts if a.uid == uid), None)
+            raise CodexError(session.refusal(f"Account-{account.number} ({account.label})" if account
+                                             else "This Codex account"))
 
     def is_running(self, uid: str) -> bool:
-        """Whether a ``run`` session is using this account."""
-        try:
-            self._idle(self.profile(uid))
-        except CodexError:
-            return True
-        return False
+        """Whether a ``run`` session is using this account, or may be."""
+        return running.find(self.profile(uid) / "run.pid") is not None
 
     def _record_edit(self, account: Account, action: str) -> None:
         # Recovery needs only the ID: restore an interrupted registration
@@ -406,7 +401,7 @@ class Store:
             if account.uid == old:
                 return account
             profile = self.profile(account.uid)
-            self._idle(profile)
+            self._idle(account.uid)
             if not profile.is_dir():
                 raise CodexError("Missing Codex profile. Sign in again.")
             with self._profile_locks(old, account.uid):
@@ -612,7 +607,7 @@ class Store:
                     return None
                 profile = self.profile(seen.uid)
                 _private_dir(profile)
-                self._idle(profile)
+                self._idle(seen.uid)
                 # A switch needs this lock too, so the login stays a saved one.
                 # Someone else is on it: don't make the index wait for them.
                 held.enter_context(_auth_locks(profile, timeout=0))
@@ -662,7 +657,7 @@ class Store:
         with self.locked():
             account = self.resolve(target)
             profile = self.profile(account.uid)
-            self._idle(profile)
+            self._idle(account.uid)
             live = Login.read(self.home)
             if live and live.uid == account.uid:
                 raise CodexError("Use plain 'codex' for the live login or switch away first.")
@@ -676,17 +671,17 @@ class Store:
                                  f"as it is. Sign in again with: cswap codex login {account.number}")
             _seed_config(self.home, profile)
             pid_file = profile / "run.pid"
-            atomic_write_text(pid_file, "0", follow_symlinks=False)
+            entry = running.enter(pid_file, os.getpid(), starting=True)
             try:
                 child = subprocess.Popen(["codex", "--no-daemon", *args], env=_env(profile))
-            except OSError:
-                pid_file.unlink()
+            except Exception:  # not Ctrl-C, which can come after Codex started
+                running.leave(pid_file, entry)
                 raise
-            atomic_write_text(pid_file, str(child.pid), follow_symlinks=False)
+            with suppress(OSError):  # else the account stays entered under cswap itself
+                entry = running.enter(pid_file, child.pid)
         try:
             return child.wait()
         finally:
             if child.poll() is not None:
                 with self.locked():
-                    if pid_file.exists() and _read_json(pid_file) == child.pid:
-                        pid_file.unlink()
+                    running.leave(pid_file, entry)

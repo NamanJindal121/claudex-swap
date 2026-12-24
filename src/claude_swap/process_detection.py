@@ -105,11 +105,16 @@ def _is_pid_alive_windows(pid: int) -> bool:
         import ctypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if handle:
+            # An ended process can still be opened while anyone holds a handle to
+            # it. Only an exit code proves that it ended.
+            code = ctypes.c_ulong()
+            known = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
             kernel32.CloseHandle(handle)
-            return True
+            return not known or code.value == STILL_ACTIVE
         return False
     except Exception:
         return False
