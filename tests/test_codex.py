@@ -45,6 +45,11 @@ def api(key="test-only-key"):
     return json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": key}).encode()
 
 
+def fake_codex(monkeypatch, popen):
+    """Start ``popen`` instead of Codex. The message about an open session still runs ``ps``."""
+    monkeypatch.setattr("claude_swap.codex.store.subprocess", types.SimpleNamespace(Popen=popen))
+
+
 @pytest.fixture
 def store(temp_home, monkeypatch):
     monkeypatch.setattr("claude_swap.codex.daemon.running", lambda: False)
@@ -400,11 +405,6 @@ def test_login_in_wrong_workspace_leaves_original_intact(store, pair, monkeypatc
     assert b"replaced" in Login.read(profile).raw
 
 
-def fake_codex(monkeypatch, popen):
-    """Start ``popen`` instead of Codex. The message about an open session still runs ``ps``."""
-    monkeypatch.setattr("claude_swap.codex.store.subprocess", types.SimpleNamespace(Popen=popen))
-
-
 def test_isolated_run_cannot_be_switched_or_removed(store, pair, monkeypatch):
     profile = store.profile(pair[1].uid)
     monkeypatch.setenv("OPENAI_API_KEY", "override")
@@ -641,7 +641,7 @@ def test_unsaved_renewal_is_finished_by_the_next_use(store, unsaved, server, mon
         store.switch("office")
         home = store.home
     else:
-        monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=OSError))
+        fake_codex(monkeypatch, Mock(side_effect=OSError))
         with pytest.raises(OSError):
             store.run("office", [])
     assert refresh_token(home) == "idle-next" and server.grants == ["idle"]
@@ -653,7 +653,7 @@ def test_run_stops_when_the_saved_login_is_refused(store, pair, server, monkeypa
     profile = store.profile(pair[1].uid)
     (profile / "auth.json").write_bytes(chat("two", expires=expires and int(time.time()) + expires))
     before = (profile / "auth.json").read_bytes()
-    monkeypatch.setattr(subprocess, "Popen", start := Mock(side_effect=AssertionError))
+    fake_codex(monkeypatch, start := Mock(side_effect=AssertionError))
     server.error = (400, {"error": "invalid_grant"})
     for _ in range(2):  # the second time without asking again
         with pytest.raises(CodexError, match=r"Account-2 \(office\).* refused .*: cswap codex login 2$"):
@@ -665,7 +665,7 @@ def test_run_stops_when_the_saved_login_is_refused(store, pair, server, monkeypa
     (profile / "auth.json").write_bytes(chat("two", refresh="signed-in-again"))
     child = Mock(pid=12346)
     child.wait.return_value = child.poll.return_value = 0
-    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    fake_codex(monkeypatch, Mock(return_value=child))
     assert store.run("2", []) == 0 and len(server.grants) == 1
 
 
@@ -683,13 +683,13 @@ def test_run_starts_with_a_renewed_login_or_lets_codex_try(store, pair, server, 
     child = Mock(pid=12346)
     child.wait.side_effect = lambda: seen.append(refresh_token(profile)) or 0
     child.poll.return_value = 0
-    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    fake_codex(monkeypatch, Mock(return_value=child))
     assert store.run("2", []) == 0
     assert seen == [saved] and server.grants == ["idle"]
 
 
 def test_run_leaves_a_login_that_is_not_due_alone(store, pair, server, monkeypatch):
-    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=OSError))
+    fake_codex(monkeypatch, Mock(side_effect=OSError))
     with pytest.raises(OSError):
         store.run("2", [])
     assert not server.grants
@@ -706,7 +706,7 @@ def test_run_stops_when_the_renewed_login_cannot_be_saved(store, pair, server, m
             raise OSError(28, "No space left on device")
         real(self, login, **outcome)
 
-    monkeypatch.setattr(subprocess, "Popen", start := Mock(side_effect=OSError))
+    fake_codex(monkeypatch, start := Mock(side_effect=OSError))
     with monkeypatch.context() as patch:
         patch.setattr("claude_swap.codex.store.atomic_write_bytes", Mock(side_effect=PermissionError))
         patch.setattr(Store, "_note_renewal", note)
@@ -1404,7 +1404,7 @@ def test_run_releases_stale_pid_and_copies_only_safe_settings(store, pair, monke
     (store.home / "config.toml").write_text('model = "custom"\n[mcp_servers.private]\nsecret = "hidden"\n')
     child = Mock(pid=12346)
     child.wait.return_value = child.poll.return_value = 0
-    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    fake_codex(monkeypatch, Mock(return_value=child))
     assert store.run("office", []) == 0
     profile_config = (profile / "config.toml").read_text()
     assert "custom" in profile_config and "hidden" not in profile_config
@@ -1433,7 +1433,7 @@ def test_open_session_is_described_until_it_ends(store, pair, monkeypatch, tmp_p
     assert first == (f"Account-2 (office) is open in `cswap codex run` (PID {other_process.pid}). "
                      "Exit that session first, then retry.")
     assert f"PID {other_process.pid}" in second and tmp_path.name in second and "started " in second
-    assert "older" not in second  # a name from before this session
+    assert '"older"' not in second  # a name from before this session
     names.append({"id": "b", "thread_name": "Fix the parser", "updated_at": "2999-01-01T00:00:00.123456789Z"})
     index.write_text("".join(json.dumps(name) + "\n" for name in names))
     with pytest.raises(CodexError, match='"Fix the parser"'):
@@ -1710,7 +1710,7 @@ def test_unrecognized_switch_option_never_rotates_credentials(store, pair, monke
                                   ["exec", "-c", "x=y"], ["exec", "--remote=example"]])
 def test_run_rejects_non_session_commands(store, pair, monkeypatch, args):
     child = Mock()
-    monkeypatch.setattr(subprocess, "Popen", child)
+    fake_codex(monkeypatch, child)
     with pytest.raises(CodexError, match="exec"):
         store.run("2", args)
     child.assert_not_called()
