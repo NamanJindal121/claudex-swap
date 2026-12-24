@@ -643,6 +643,79 @@ def test_unsaved_renewal_is_finished_by_the_next_use(store, unsaved, server, mon
     assert "idle-next" not in (unsaved / "renewal.json").read_text()
 
 
+@pytest.mark.parametrize("expires", [0, 60])
+def test_run_stops_when_the_saved_login_is_refused(store, pair, server, monkeypatch, expires):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", expires=expires and int(time.time()) + expires))
+    before = (profile / "auth.json").read_bytes()
+    monkeypatch.setattr(subprocess, "Popen", start := Mock(side_effect=AssertionError))
+    server.error = (400, {"error": "invalid_grant"})
+    for _ in range(2):  # the second time without asking again
+        with pytest.raises(CodexError, match=r"Account-2 \(office\).* refused .*: cswap codex login 2$"):
+            store.run("2", [])
+    assert len(server.grants) == 1 and not start.called
+    assert (profile / "auth.json").read_bytes() == before
+    assert not (profile / "config.toml").exists() and not (profile / "run.pid").exists()
+    # A login saved since then is not the refused one.
+    (profile / "auth.json").write_bytes(chat("two", refresh="signed-in-again"))
+    child = Mock(pid=12346)
+    child.wait.return_value = child.poll.return_value = 0
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    assert store.run("2", []) == 0 and len(server.grants) == 1
+
+
+@pytest.mark.parametrize("error, saved", [
+    (None, "idle-next"), ((503, {}), "idle"), ((429, {"error": "invalid_grant"}), "idle"), ("offline", "idle"),
+])
+def test_run_starts_with_a_renewed_login_or_lets_codex_try(store, pair, server, monkeypatch, error, saved):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    if error == "offline":
+        server.during = Mock(side_effect=urllib.error.URLError("no network"))
+    else:
+        server.error = error
+    seen = []
+    child = Mock(pid=12346)
+    child.wait.side_effect = lambda: seen.append(refresh_token(profile)) or 0
+    child.poll.return_value = 0
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    assert store.run("2", []) == 0
+    assert seen == [saved] and server.grants == ["idle"]
+
+
+def test_run_leaves_a_login_that_is_not_due_alone(store, pair, server, monkeypatch):
+    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=OSError))
+    with pytest.raises(OSError):
+        store.run("2", [])
+    assert not server.grants
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_run_stops_when_the_renewed_login_cannot_be_saved(store, pair, server, monkeypatch, kept):
+    profile = store.profile(pair[1].uid)
+    (profile / "auth.json").write_bytes(chat("two", refresh="idle", expires=0))
+    real = Store._note_renewal
+
+    def note(self, login, **outcome):
+        if "renewed" in outcome and not kept:
+            raise OSError(28, "No space left on device")
+        real(self, login, **outcome)
+
+    monkeypatch.setattr(subprocess, "Popen", start := Mock(side_effect=OSError))
+    with monkeypatch.context() as patch:
+        patch.setattr("claude_swap.codex.store.atomic_write_bytes", Mock(side_effect=PermissionError))
+        patch.setattr(Store, "_note_renewal", note)
+        with pytest.raises(CodexError, match="not saved.*disk space and file permissions") as stopped:
+            store.run("2", [])
+    assert ("cswap codex login 2" in str(stopped.value)) is not kept  # only when nothing else helps
+    assert refresh_token(profile) == "idle" and not start.called
+    if kept:
+        with pytest.raises(OSError):
+            store.run("2", [])
+        assert refresh_token(profile) == "idle-next" and start.called
+    assert server.grants == ["idle"]
+
+
 def test_unsaved_renewal_is_not_put_off_by_a_recent_check(store, unsaved, server):
     assert views.snapshot(reuse_s=60)["accounts"][1]["usage"]["state"] == "ok"
     assert refresh_token(unsaved) == "idle-next"
