@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -87,6 +88,13 @@ class TestIsPidAlive:
     def test_current_process_is_alive(self):
         """Smoke test on the real platform branch (win32 or POSIX)."""
         assert is_pid_alive(os.getpid()) is True
+
+    def test_ended_process_is_not_alive_while_its_handle_is_open(self):
+        """``child`` keeps a handle, with which Windows can still open it."""
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+            assert is_pid_alive(child.pid) is True
+            child.communicate(b"\n")
+            assert is_pid_alive(child.pid) is False
 
     def test_invalid_pid_zero(self):
         assert is_pid_alive(0) is False
