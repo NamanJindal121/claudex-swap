@@ -705,7 +705,8 @@ class Store:
         """Run a fixed prompt in the selected home. Never move or copy a login."""
         check_storage(self.home)
         args = ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
-                "--sandbox", "read-only", "--model", model, "--", "Reply only OK. No tools."]
+                "--sandbox", "read-only", "--model", model, '-c', 'model_reasoning_effort="low"',
+                "--", "Reply only OK. No tools."]
         with tempfile.TemporaryDirectory() as cwd:
             with self.locked():
                 account = next((a for a in self.accounts if a.uid == uid), None)

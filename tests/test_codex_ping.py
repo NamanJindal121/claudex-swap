@@ -70,6 +70,7 @@ def test_cli_ping(store, pair, worker, monkeypatch, target, active, capsys):
     assert args[0][:3] == ['codex', '--no-daemon', 'exec']
     assert '--ignore-user-config' in args[0] and '--ephemeral' in args[0]
     assert args[0][args[0].index('--model') + 1] == 'small-1.2'
+    assert args[0][args[0].index('-c') + 1] == 'model_reasoning_effort="low"'
     assert Path(opts['env']['CODEX_HOME']) == (store.home if active else store.profile(pair[1].uid))
     assert not Path(opts['cwd']).exists()
     assert (store.home / 'auth.json').read_bytes() == before

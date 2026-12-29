@@ -92,7 +92,7 @@ See [background automation](background.md) for login behavior and troubleshootin
 
 The worker checks enabled, locally saved ChatGPT accounts, including the native login. It never switches logins or selects a proxy account. It skips busy profiles, failed usage checks, incomplete 5h/weekly data and exhausted accounts. After a reset (including an already idle window on startup), it samples a 1–120 second delay per window. Confirmation takes at least four seconds; wakeups, network checks or a sleeping computer can delay dispatch. Both idle windows share one request. A zero percentage alone isn't enough: a fresh reading must still show a full window with a moving reset time. If ordinary use fixes that time first, the ping is skipped. This is a heuristic, not an atomic reservation with the provider. Attempts are recorded before sending, so even an uncertain result can suppress retries for the window.
 
-Pings run `codex --no-daemon exec` with an empty temporary working directory, read-only sandbox, ephemeral session and `--ignore-user-config`. No project trust is granted. Built-in instructions and tool definitions may still consume tokens. Use a Codex version supporting those options.
+Manual and automatic pings explicitly request `low` reasoning effort. Choose a model that supports it. Pings run `codex --no-daemon exec` with an empty temporary working directory, read-only sandbox, ephemeral session and `--ignore-user-config`. No project trust is granted. Built-in instructions and tool definitions may still consume tokens. Use a Codex version supporting those options.
 
 ### Ping history
 
