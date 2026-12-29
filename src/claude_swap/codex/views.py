@@ -276,10 +276,11 @@ def account_info(account: Account) -> dict:
 
 
 def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False,
-             usable_first: bool = False, ask_proxy: bool = True) -> dict:
+             usable_first: bool = False, ask_proxy: bool = True,
+             ping_uids: set[str] | None = None) -> dict:
     """The accounts and their usage, and which one the proxy uses if one is set up."""
     answer = proxy.ask(Store().root, reuse=reuse_s > 0) if ask_proxy and not status else None
-    result = _snapshot(status, reuse_s, internal, usable_first)
+    result = _snapshot(status, reuse_s, internal, usable_first, ping_uids)
     if answer:
         mark_proxy(result, answer(), internal)
     return result
@@ -328,7 +329,8 @@ def _proxy_label(account: proxy.ProxyAccount, others: list[proxy.ProxyAccount]) 
     return f"{account.label} [{workspace[:size] or 'unknown'}]"
 
 
-def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) -> dict:
+def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool,
+              ping_uids: set[str] | None = None) -> dict:
     store = Store()
     result = {"schemaVersion": 1, "activeAccountNumber": None, "accounts": []}
     if not store.index.exists():
@@ -352,6 +354,9 @@ def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) 
                 if active:
                     result["activeAccountNumber"] = str(account.number)
                 if status and not active:
+                    continue
+                if ping_uids is not None and (account.uid not in ping_uids or account.disabled
+                                              or store.is_running(account.uid)):
                     continue
                 row = account_info(account)
                 row["uid"], row["priority"] = account.uid, account.priority

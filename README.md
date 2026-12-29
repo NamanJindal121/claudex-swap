@@ -54,6 +54,7 @@ cswap list
 - **Live dashboard:** open `cswap tui` or `cswap watch`. Filled bars show usage consumed; countdowns show when each window resets.
 - **Manage accounts:** `cswap claude login` and `cswap codex login` add separate logins. Use aliases to distinguish them.
 - **Switch explicitly:** `cswap claude switch work` or `cswap codex switch work`. Unqualified account changes still target Claude.
+- **[Codex Auto Ping](docs/codex.md#auto-ping):** set `codex.pingModel`, then `cswap config set codex.autoPing true` to start the [shared background service](docs/background.md). Pings consume usage.
 - **Parallel sessions:** `cswap claude run work` or `cswap codex run work` launches one account in its own profile.
 - **Automatic switching:** [`cswap auto`](#automatic-switching) covers Claude accounts. Codex accounts can [join in](https://github.com/NamanJindal121/claudex-swap/blob/main/docs/codex.md#auto-switching), once you turn that on.
 
@@ -138,6 +139,8 @@ Or let claudex-swap auto-pick by remaining quota — `cswap switch --strategy be
 **Note:** You usually don't need to restart — on Linux/Windows the new account is picked up automatically, and on macOS after the Keychain cache expires. To apply it instantly, restart Claude Code or reopen the VS Code extension tab. See [Tips](#tips) for the per-platform details.
 
 ### Automatic switching
+
+For [background switching at login](docs/background.md), set `claude.backgroundSwitch` or `codex.backgroundSwitch`. Check `cswap background status`; no terminal needs to stay open.
 
 Let claudex-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
 

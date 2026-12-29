@@ -77,7 +77,7 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 
-Events about Codex accounts have kinds that start with `codex-`. They appear only with `codex.autoSwitch` on, or in `cswap codex auto --json`. Two have no Claude counterpart: `codex-waiting` (a switch waits until Codex is idle; `to` is the account, `waitingFor` lists what is running, and with `dryRun` it only would wait) and `codex-notice` (`message`: something to do after a switch).
+Events about Codex accounts have kinds that start with `codex-`. They appear with `codex.autoSwitch` or `codex.autoPing` on, or in `cswap codex auto --json`. Two have no Claude counterpart: `codex-waiting` (a switch waits until Codex is idle; `to` is the account, `waitingFor` lists what is running, and with `dryRun` it only would wait) and `codex-notice` (`message`: a ping result, dry-run notice or something to do after a switch).
 
 ## `cswap tokens --json`
 

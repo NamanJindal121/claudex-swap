@@ -1436,6 +1436,11 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
+        ping = None
+        if codex_too and load_codex_settings(switcher.backup_dir).auto_ping:
+            from claude_swap.codex.ping import AutoPing
+
+            ping = AutoPing(codex_emit, args.dry_run)
         if codex_too and load_codex_settings(switcher.backup_dir).auto_switch:
             from claude_swap.codex.auto import CodexAutoSwitch
 
@@ -1445,6 +1450,8 @@ Defaults live in settings.json in the backup root; flags override them.
             outcome = engine.tick()
             if codex_engine:
                 codex_engine.tick()
+            if ping:
+                ping.tick()
             sys.exit(outcome.value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
@@ -1481,6 +1488,9 @@ Defaults live in settings.json in the backup root; flags override them.
                 print(dimmed("Codex accounts too, only while Codex is idle"))
             codex_thread = threading.Thread(target=codex_engine.run, daemon=True)
             codex_thread.start()
+        if ping:
+            with ping.alongside():
+                sys.exit(engine.run_loop())
         sys.exit(engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
@@ -1613,6 +1623,7 @@ Examples:
             help="Emit machine-readable JSON to stdout",
         )
     p_set = sub.add_parser("set", help="Validate and persist one setting")
+    p_set.add_argument("--foreground-only", action="store_true", help="configure Auto Ping without registering a login service")
     p_set.add_argument("key", metavar="KEY")
     p_set.add_argument("value", metavar="VALUE")
     p_unset = sub.add_parser("unset", help="Remove one setting (revert to the default)")
@@ -1684,7 +1695,11 @@ Examples:
                 print(format_setting_value(value))
         elif action == "set":
             dialog_stored = stored_disable_account_dialog(root)
-            value = set_setting(root, args.key, args.value)
+            from .background import changing
+            if args.foreground_only and args.key != "codex.autoPing":
+                parser.error("--foreground-only applies to codex.autoPing")
+            with changing(root, args.key, args.foreground_only):
+                value = set_setting(root, args.key, args.value)
             if args.key == dialog_key:
                 apply_account_dialog(root, value, stored_before=dialog_stored)
             print(f"{args.key} = {format_setting_value(value)}")
@@ -1705,7 +1720,10 @@ Examples:
         elif action == "unset":
             dialog_before = load_claude_settings(root).disable_account_dialog
             dialog_stored = stored_disable_account_dialog(root)
-            if unset_setting(root, args.key):
+            from .background import changing
+            with changing(root, args.key):
+                removed = unset_setting(root, args.key)
+            if removed:
                 spec = setting_spec(args.key)
                 value, is_set = next(
                     (v, s) for sp, v, s in effective_settings(root) if sp is spec
@@ -2053,6 +2071,15 @@ def main() -> None:
     except Exception:
         pass  # theme is cosmetic; never block the CLI on it
 
+    if provider is None and argv[:1] == ["background"]:
+        import subprocess
+        from . import background
+        try:
+            background.main(argv[1:])
+        except (ClaudeSwitchError, OSError, subprocess.SubprocessError) as exc:
+            error(f"Error: {exc}")
+            sys.exit(1)
+        return
     if provider == "codex":
         codex_cli.main(argv, _prog_name())
         return

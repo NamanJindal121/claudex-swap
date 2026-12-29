@@ -670,18 +670,57 @@ class Store:
                                  "saved login, so no session can start from it. The session profile was left "
                                  f"as it is. Sign in again with: cswap codex login {account.number}")
             _seed_config(self.home, profile)
-            pid_file = profile / "run.pid"
-            entry = running.enter(pid_file, os.getpid(), starting=True)
-            try:
-                child = subprocess.Popen(["codex", "--no-daemon", *args], env=_env(profile))
-            except Exception:  # not Ctrl-C, which can come after Codex started
-                running.leave(pid_file, entry)
-                raise
-            with suppress(OSError):  # else the account stays entered under cswap itself
-                entry = running.enter(pid_file, child.pid)
+            child, entry = self._start(profile, profile, args)
+        return self._wait(profile, child, entry)
+
+    def _start(self, profile, home, args, **options):
+        """Register the child under the account lock, then wait outside it."""
+        pid_file = profile / "run.pid"
+        entry = running.enter(pid_file, os.getpid(), starting=True)
         try:
-            return child.wait()
+            child = subprocess.Popen(["codex", "--no-daemon", *args], env=_env(home), **options)
+        except Exception:
+            running.leave(pid_file, entry)
+            raise
+        with suppress(OSError):
+            entry = running.enter(pid_file, child.pid)
+        return child, entry
+
+    def _wait(self, profile, child, entry, *, timeout=None):
+        try:
+            if timeout is None:
+                return child.wait()
+            try:
+                return child.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                child.kill()
+                child.wait()
+                raise
         finally:
             if child.poll() is not None:
                 with self.locked():
-                    running.leave(pid_file, entry)
+                    running.leave(profile / "run.pid", entry)
+
+    def ping(self, uid: str, model: str, claim) -> None:
+        """Run a fixed prompt in the selected home. Never move or copy a login."""
+        check_storage(self.home)
+        args = ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
+                "--sandbox", "read-only", "--model", model, "--", "Reply only OK. No tools."]
+        with tempfile.TemporaryDirectory() as cwd:
+            with self.locked():
+                account = next((a for a in self.accounts if a.uid == uid), None)
+                if not account or account.disabled:
+                    raise CodexError("Account removed or disabled.")
+                self._idle(uid)
+                profile = self.profile(uid)
+                live = Login.read(self.home)
+                home = self.home if live and live.uid == uid else profile
+                with _auth_locks(home):
+                    login = live if home == self.home else self._saved(uid)
+                    if not login or login.uid != uid or not login.access or login.expired or self.is_dead(login):
+                        raise CodexError("Ping needs a usable ChatGPT login.")
+                    claim()
+                    child, entry = self._start(profile, home, args, cwd=cwd, stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if self._wait(profile, child, entry, timeout=60):
+                raise CodexError("Codex ping failed. Check your login, CLI version and codex.pingModel.")
