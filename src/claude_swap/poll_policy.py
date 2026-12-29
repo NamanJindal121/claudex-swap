@@ -75,6 +75,10 @@ from claude_swap.lines import window_line
 # one token is 1/SERVE_TTL_S regardless of how many surfaces are open.
 SERVE_TTL_S = 180.0
 
+# Codex idle-window confirmation and maximum post-reset delay.
+PING_CONFIRM_S = 4
+PING_JITTER_S = 120
+
 # Normal cadence floor — movement can halve an interval down to this, never
 # below.
 MIN_INTERVAL_S = 180.0

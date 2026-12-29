@@ -112,6 +112,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
         command = commands.add_parser(name, help=help_text)
         command.add_argument("account")
     auto = commands.add_parser("auto", help="switch when the login in use nears a limit, once Codex is idle")
+    auto.add_argument("--ping-only", action="store_true", help="run only codex.autoPing, without switching")
     auto.add_argument("--once", action="store_true",
                       help="check once and exit: 0 switched, 1 error, 2 nothing to do, 3 blocked or waiting")
     auto.add_argument("--json", action="store_true", help="one JSON event per line")
@@ -128,6 +129,13 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     remote.add_argument("--off", action="store_true", help="forget the proxy's address and key")
     remote.add_argument("--auto", choices=("on", "off"),
                         help="let the proxy switch by itself when its account hits a limit; saved on the proxy")
+    ping = commands.add_parser("ping", help="send one minimal request without switching (consumes usage)")
+    target = ping.add_mutually_exclusive_group(required=True)
+    target.add_argument("account", nargs="?", help="Codex slot or alias")
+    target.add_argument("--status", action="store_true", help="show the worker and last ping per account")
+    target.add_argument("--history", nargs="?", const="", metavar="ACCOUNT",
+                        help="recent ping events, optionally for a slot or alias")
+    ping.add_argument("--limit", type=int, help="number of events to show with --history (default 20)")
     run = commands.add_parser("run", help="run an inactive login in an isolated Codex home")
     run.add_argument("account")
     run.add_argument("args", nargs=argparse.REMAINDER)
@@ -165,14 +173,30 @@ def show_event(event, as_json: bool) -> None:
 def _auto(args: argparse.Namespace) -> None:
     from .auto import CodexAutoSwitch
 
+    from .ping import AutoPing, settings, MODEL_REQUIRED
+
+    ping = AutoPing(lambda event: show_event(event, args.json), args.dry_run)
+    if args.ping_only:
+        cfg = settings()
+        if not cfg.auto_ping:
+            raise CodexError("First run: cswap config set codex.autoPing true")
+        if not cfg.ping_model:
+            raise CodexError(MODEL_REQUIRED)
+        if args.once:
+            sys.exit(ping.tick().value)
+        signal.signal(signal.SIGTERM, lambda *_: ping.stop.set())
+        ping.run()
+        return
     engine = CodexAutoSwitch(merged_with_cli(load_settings(paths.get_backup_root()), args),
                              lambda event: show_event(event, args.json), dry_run=args.dry_run)
     if args.once:
+        ping.tick()
         sys.exit(engine.tick().value)
     signal.signal(signal.SIGTERM, lambda *_: engine.stop())
     if not args.json:
         print(dimmed("Codex auto-switch running. It switches only while Codex is idle. Ctrl-C to stop"))
-    engine.run()
+    with ping.alongside():
+        engine.run()
 
 
 def _pick(strategy: str, as_json: bool) -> tuple[dict | None, dict]:
@@ -279,6 +303,22 @@ def main(argv: list[str], prog: str) -> None:
             if (args.setup is not None) + args.off + bool(args.account) + bool(args.auto) > 1:
                 parser.error("choose an account, --setup, --auto or --off")
             _proxy(store, args)
+            return
+        if verb == "ping":
+            from .ping import manual
+
+            from .ping_history import render
+
+            if args.limit is not None and (args.history is None or args.limit < 1):
+                parser.error("--limit needs --history and a positive number")
+            if args.status:
+                from ..background import show_status
+                show_status(paths.get_backup_root())
+                print(render(store, summary=True))
+            elif args.history is not None:
+                print(render(store, target=args.history, limit=args.limit or 20))
+            else:
+                print(manual(store, args.account))
             return
         if verb == "run":
             sys.exit(store.run(args.account, args.args))

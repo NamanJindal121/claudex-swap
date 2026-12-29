@@ -35,6 +35,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from claude_swap.codex.models import MODEL_ID, validate_ping_model
 from claude_swap.exceptions import ConfigError
 from claude_swap.fsutil import atomic_write_text, publish_target
 
@@ -161,6 +162,7 @@ class ClaudeSettings:
     """
 
     disable_account_dialog: bool = False
+    background_switch: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,9 @@ class CodexSettings:
     also switches Codex accounts. `cswap codex auto` does so either way."""
 
     auto_switch: bool = False
+    background_switch: bool = False
+    auto_ping: bool = False
+    ping_model: str | None = None
 
 
 _SECTION_DEFAULT_SOURCES = {
@@ -255,9 +260,21 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",
             help="Open Claude Code sessions continue after a switch without asking (sets a variable in Claude Code's settings.json)",
         ),
+        SettingSpec("claude", "backgroundSwitch", "background_switch", "bool",
+                    help="Run Claude account switching in the shared login service"),
+        SettingSpec("codex", "backgroundSwitch", "background_switch", "bool",
+                    help="Run native Codex switching in the shared login service"),
         SettingSpec(
             "codex", "autoSwitch", "auto_switch", "bool",
             help="cswap auto also switches Codex accounts, once Codex is idle",
+        ),
+        SettingSpec(
+            "codex", "autoPing", "auto_ping", "bool",
+            help="Ping enabled Codex accounts after an idle reset (consumes usage)",
+        ),
+        SettingSpec(
+            "codex", "pingModel", "ping_model", "string",
+            help="Explicit Codex model ID for manual and automatic pings",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -558,8 +575,8 @@ def load_claude_settings(backup_root: Path) -> ClaudeSettings:
             "settings.json: claude.disableAccountDialog %r is not true or false; using %r",
             value, default.disable_account_dialog,
         )
-        return default
-    return ClaudeSettings(disable_account_dialog=value)
+        value = default.disable_account_dialog
+    return ClaudeSettings(disable_account_dialog=value, background_switch=section.get("backgroundSwitch") is True)
 
 
 def explicit_disable_account_dialog(backup_root: Path) -> bool | None:
@@ -716,13 +733,15 @@ def explicit_share_history(backup_root: Path) -> bool | None:
 
 
 def load_codex_settings(backup_root: Path) -> CodexSettings:
-    """Load the codex section; missing/corrupt file or non-boolean → default."""
+    """Invalid fields never turn on automatic actions or select another model."""
     section = _read_raw(settings_path(backup_root)).get("codex")
-    value = section.get("autoSwitch", False) if isinstance(section, dict) else False
-    if not isinstance(value, bool):
-        _logger.warning("settings.json: codex.autoSwitch %r is not true or false; using False", value)
+    if not isinstance(section, dict):
         return CodexSettings()
-    return CodexSettings(auto_switch=value)
+    model = section.get("pingModel")
+    return CodexSettings(auto_switch=section.get("autoSwitch") is True,
+                         background_switch=section.get("backgroundSwitch") is True,
+                         auto_ping=section.get("autoPing") is True,
+                         ping_model=model if isinstance(model, str) and MODEL_ID.fullmatch(model) else None)
 
 
 def load_update_settings(backup_root: Path) -> UpdateSettings:
@@ -822,6 +841,8 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
         return raw_value
     if spec.kind == "string":
         value = raw_value.strip()
+        if spec.dotted == "codex.pingModel":
+            validate_ping_model(value)
         if not value:
             raise ConfigError(
                 f"{spec.dotted} expects a non-empty value; use "

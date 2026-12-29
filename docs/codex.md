@@ -74,6 +74,38 @@ The dashboard's auto-switch page (`g`) covers both services. It starts in dry-ru
 
 Run it in your normal terminal: the restarted server, and the commands Codex runs, get their environment from there.
 
+## Auto Ping
+
+Pings use real Codex quota. Choose a native model ID your plan supports that counts toward the desired limits (not a proxy alias). `config set` checks the exact, case-sensitive IDs listed by the native Codex picker (`codex debug models`). A typo prints the available IDs. If the catalog is unavailable, the previous setting stays in place. This check does not send a prompt or guarantee access on every saved account. There is no default model or automatic model substitution by cswap. Cost and eligibility depend on your plan; a successful command doesn't prove the clock started.
+
+```sh
+cswap config set codex.pingModel MODEL_ID
+cswap config get codex.pingModel
+cswap codex ping personal              # explicit request, even if already running
+cswap codex ping 2                     # or by slot
+cswap config set codex.autoPing true   # off by default; starts the shared worker
+cswap codex ping --status              # check the worker and model
+cswap config set codex.autoPing false  # stop Auto Ping only
+```
+
+See [background automation](background.md) for login behavior and troubleshooting. To test without installing a service, **instead** use `cswap config set --foreground-only codex.autoPing true`, then `cswap codex auto --ping-only --dry-run`. Omit `--dry-run` for real requests. Foreground `cswap auto` and `cswap codex auto` can also include Auto Ping alongside their usual switching work. `--once` performs one observation, not a wait; `--ping-only --once` exits 0 for a request, 1 for an error or 2 for no action. Disable Auto Ping before running `cswap config unset codex.pingModel`.
+
+The worker checks enabled, locally saved ChatGPT accounts, including the native login. It never switches logins or selects a proxy account. It skips busy profiles, failed usage checks, incomplete 5h/weekly data and exhausted accounts. After a reset (including an already idle window on startup), it samples a 1–120 second delay per window. Confirmation takes at least four seconds; wakeups, network checks or a sleeping computer can delay dispatch. Both idle windows share one request. A zero percentage alone isn't enough: a fresh reading must still show a full window with a moving reset time. If ordinary use fixes that time first, the ping is skipped. This is a heuristic, not an atomic reservation with the provider. Attempts are recorded before sending, so even an uncertain result can suppress retries for the window.
+
+Manual and automatic pings explicitly request `low` reasoning effort. Choose a model that supports it. Pings run `codex --no-daemon exec` with an empty temporary working directory, read-only sandbox, ephemeral session and `--ignore-user-config`. No project trust is granted. Built-in instructions and tool definitions may still consume tokens. Use a Codex version supporting those options.
+
+### Ping history
+
+```sh
+cswap codex ping --status                  # worker, last successful ping and reset estimates
+cswap codex ping --history                 # latest 20 events across saved accounts
+cswap codex ping --history work --limit 5  # alias or slot number, newest first
+```
+
+These commands read local data only. Times use the local time zone. Reset estimates come from the scheduler’s last observations, not a fresh quota request. Each profile retains the latest 100 events in `ping-history.json`, independently of the claims in `ping.json`. Events include the time, model, trigger (manual, 5h, weekly or both), outcome and a short reason where relevant. They do not contain prompts, model output, tokens or email addresses.
+
+`success` means the Codex process exited successfully, **not** that the provider started a window. A timeout leaves the outcome unknown. A pending check cancelled because of usage, an exhausted quota or unavailable readings is recorded as skipped. Routine polls, dry runs and events before this feature was installed are not recorded. A worker interrupted before it can save the result may leave a claim without an event; a history write error never causes another ping.
+
 ## Usage
 
 For registered ChatGPT logins, cswap reads the primary and secondary limits directly from the ChatGPT usage endpoint. The list, status, dashboard, watch and switch views use the same bars and reset countdowns as Claude. The filled part shows percent used, the track shows what remains, and the labels use the actual window lengths. If ChatGPT reports extra limits for an account, their windows are rows below those, labelled with the limit's name and the window length, like Claude's per-model limits. The grey pace mark and the amber auto-switch line are as for Claude. Narrow terminals and piped output use text rows instead. The dashboard reuses readings for up to a minute; press `f` to refresh. This is a best-effort internal interface, not a billing API. A missing window, offline service, expired token or API-key login does not mean zero usage. No usage request is made for API keys.
