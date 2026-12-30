@@ -53,6 +53,13 @@ class Account:
     def label(self) -> str:
         return self.alias or self.email or ("ChatGPT" if self.workspace else "API key")
 
+    @property
+    def full_name(self) -> str:
+        """Everything that tells it apart from an account with the same email."""
+        email = f", {self.email}" if self.alias and self.email else ""
+        workspace = f" [{self.workspace[:8]}]" if self.workspace else ""
+        return f"Account-{self.number} ({self.label}{email}{workspace})"
+
 
 def _private_dir(path: Path) -> None:
     if is_link(path):
@@ -113,6 +120,10 @@ def needs_sign_in(number: int | str) -> str:
 
 def sign_in_again(numbers: list) -> str:
     return "Log in again with: " + " or ".join(f"cswap codex login {n}" for n in numbers)
+
+
+def _no_login(account: Account) -> str:
+    return f"The saved login is missing or belongs to another account. {sign_in_again([account.number])}"
 
 
 def _same_tokens(doc: dict, login: Login) -> bool:
@@ -221,8 +232,10 @@ class Store:
     def _save_login(self, profile: Path, account: Account | None, login: Login,
                     alias: str, *, live: bool) -> Account:
         existing = Login.read(profile)
-        if existing and (live or not account or existing.uid != login.uid):
+        if existing and (live or not account):
             raise CodexError("Conflicting saved Codex login. Refusing to overwrite it.")
+        if account:
+            self._keep_only_copy(account, existing)
         new_account = account is None
         if not account:
             number = max((a.number for a in self.accounts), default=0) + 1
@@ -251,6 +264,29 @@ class Store:
             (profile / "renewal.json").unlink(missing_ok=True)
         return account
 
+    def _keep_only_copy(self, account: Account, saved: Login | None) -> None:
+        """Refuse to replace or delete ``saved``, the login in ``account``'s profile, if
+        it is another account's and that account has no working login of its own. Signing
+        in as someone else inside ``run`` leaves one there."""
+        if not saved or saved.uid == account.uid:
+            return
+        with suppress(CodexError):
+            live = Login.read(self.home)
+            if live and live.uid == saved.uid:
+                return
+        owner = next((a for a in self.accounts if a.uid == saved.uid), None)
+        with suppress(CodexError):
+            own = Login.read(self.profile(owner.uid)) if owner else None
+            if own and own.uid == owner.uid and not self.is_dead(own):
+                return
+        name = f"Account-{owner.number} ({owner.label})" if owner else saved.email or "another account"
+        command = f"cswap codex login {owner.number}" if owner else "cswap codex login"
+        if not saved.workspace:
+            name, command = name if owner else "an API key", command + " --with-api-key"
+        raise CodexError(
+            f"Account-{account.number} ({account.label}) holds the only saved login of {name}. "
+            f"Nothing changed. Save that one first with: {command}. Then run this again.")
+
     def add(self, alias: str = "") -> Account:
         check_storage(self.home)
         with self.locked(), _auth_locks(self.home):
@@ -263,7 +299,10 @@ class Store:
         # Don't hold any lock across the browser/device flow. Check the selected
         # slot again afterwards in case someone removed or changed it meanwhile.
         with self.locked():
-            expected = self.resolve(target).uid if target else None
+            account = self.resolve(target) if target else None
+            expected = account.uid if account else None
+            if account:
+                self._keep_only_copy(account, Login.read(self.profile(expected)))
         with tempfile.TemporaryDirectory(dir=self.root, prefix="signin-") as scratch:
             home = Path(scratch)
             cmd = ["codex", "login", "-c", 'cli_auth_credentials_store="file"']
@@ -310,7 +349,7 @@ class Store:
             with self._profile_locks(uid):
                 saved = Login.read(profile)
                 live = Login.read(self.home)
-                if (saved and saved.uid != uid) or (live and live.uid == uid):
+                if (saved and saved.uid != uid and txn["action"] == "register") or (live and live.uid == uid):
                     raise CodexError("Codex login changed during recovery. No files removed.")
                 account = next((a for a in self.accounts if a.uid == uid), None)
                 if txn["action"] == "register" and saved and not account:
@@ -379,7 +418,7 @@ class Store:
         is left for the switch to report."""
         try:
             login = Login.read(self.profile(uid))
-            if not login or self.is_dead(login):
+            if not login or login.uid != uid or self.is_dead(login):
                 return True
             renewed = self._last_renewal(login).get("renewed")
         except (CodexError, OSError):
@@ -403,11 +442,11 @@ class Store:
             profile = self.profile(account.uid)
             self._idle(account.uid)
             if not profile.is_dir():
-                raise CodexError("Missing Codex profile. Sign in again.")
+                raise CodexError(_no_login(account))
             with self._profile_locks(old, account.uid):
                 incoming = self._saved(account.uid)
                 if not incoming or incoming.uid != account.uid:
-                    raise CodexError("Missing or mismatched Codex login. Sign in again.")
+                    raise CodexError(_no_login(account))
                 if live:
                     outgoing = self.profile(old)
                     if Login.read(outgoing):
@@ -500,8 +539,7 @@ class Store:
                     if live and live.uid == account.uid:
                         raise CodexError("Switch away from the live Codex account first.")
                     saved = Login.read(profile)
-                    if saved and saved.uid != account.uid:
-                        raise CodexError("Mismatched login. Refusing to delete it.")
+                    self._keep_only_copy(account, saved)
                     # Unlink only the login, never the conversation history.
                     self._record_edit(account, "remove")
                     (profile / "auth.json").unlink(missing_ok=True)
@@ -664,7 +702,7 @@ class Store:
             with _auth_locks(profile):  # a renewal in flight is about to replace this login
                 login = self._saved(account.uid)
             if not login or login.uid != account.uid:
-                raise CodexError("Missing or mismatched login. Sign in again.")
+                raise CodexError(_no_login(account))
             if self.is_dead(login):  # this exact login, not one that was saved since
                 raise CodexError(f"Account-{account.number} ({account.label}): the token endpoint refused the "
                                  "saved login, so no session can start from it. The session profile was left "

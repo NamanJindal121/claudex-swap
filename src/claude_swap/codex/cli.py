@@ -403,7 +403,7 @@ def main(argv: list[str], prog: str) -> None:
         elif verb in ("remove", "rm"):
             with store.locked():
                 selected = store.resolve(args.account)
-            if not args.yes and input(f"Remove Codex login {selected.label}? [y/N] ").lower() not in ("y", "yes"):
+            if not args.yes and input(f"Remove Codex {selected.full_name}? [y/N] ").lower() not in ("y", "yes"):
                 return
             account = store.edit(args.account, "remove", expected=selected.uid)
             print(f"{accent('Removed')} Codex Account-{account.number} ({account.label}). Profile history was not deleted.")

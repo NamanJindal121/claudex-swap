@@ -25,7 +25,7 @@ from textual.worker import WorkerState
 
 from claude_swap import codex, printer
 from claude_swap.codex import CodexError, auto, daemon, proxy, views as codex_views
-from claude_swap.codex.store import Store
+from claude_swap.codex.store import Account, Store
 from claude_swap.exceptions import SwitchError
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
@@ -579,9 +579,10 @@ class CswapApp(App):
             print(f"Removed Codex Account-{account.number} ({account.label}).")
 
         label = f"Remove Codex account {row['number']}"
+        name = Account(row["number"], uid, row["email"] or "", row["workspace"] or "", row["alias"] or "").full_name
         self.push_screen(
             ConfirmModal(
-                f"{label} ({row['label']})?\n\n"
+                f"Remove Codex {name}?\n\n"
                 "Its saved login is deleted, but access is not revoked. Its "
                 "conversations are kept.",
                 title="Remove Codex account",

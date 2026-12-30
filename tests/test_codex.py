@@ -987,6 +987,101 @@ def test_list_marks_each_account_at_its_own_threshold(store, pair, monkeypatch, 
     assert len(rows) == 2 and len(rows[0]) > len(rows[1])
 
 
+def slot_login(store, account):
+    return store.profile(account.uid) / "auth.json"
+
+
+@pytest.mark.parametrize("copy", ["live", "saved"])
+def test_a_slot_with_another_accounts_login_can_be_repaired(store, pair, monkeypatch, copy):
+    """Signing in as someone else inside ``cswap codex run`` leaves one there."""
+    slot = slot_login(store, pair[1])
+    if copy == "saved":
+        third = signin(monkeypatch, store, chat("three"), "third")
+        slot.write_bytes(chat("three", refresh="newer"))
+    else:
+        slot.write_bytes(chat("one", refresh="newer"))
+    with pytest.raises(CodexError, match="another account. Log in again with: cswap codex login 2$"):
+        store.switch("2")
+    with pytest.raises(CodexError, match="another account. Log in again with: cswap codex login 2$"):
+        store.run("2", [])
+    fresh = chat("two", refresh="fresh")
+    assert signin(monkeypatch, store, fresh, target="2").uid == pair[1].uid
+    assert slot.read_bytes() == fresh
+    if copy == "saved":
+        assert slot_login(store, third).read_bytes() == chat("three")
+    assert store.switch("2").uid == pair[1].uid
+
+
+@pytest.mark.parametrize("owner", ["unknown", "signed out", "dead", "unreadable"])
+def test_repair_and_remove_keep_the_only_copy_of_another_login(store, pair, monkeypatch, owner):
+    slot, other = slot_login(store, pair[1]), chat("three", refresh="only-copy")
+    if owner != "unknown":
+        third = signin(monkeypatch, store, chat("three"), "third")
+        if owner == "signed out":
+            slot_login(store, third).unlink()
+        elif owner == "dead":
+            store._note_renewal(Login.read(store.profile(third.uid)), dead=True)
+        else:
+            slot_login(store, third).write_bytes(b"{")
+    slot.write_bytes(other)
+    number = "" if owner == "unknown" else " 3"
+    says = rf"holds the only saved login of .*Nothing changed\. Save that one first with: cswap codex login{number}\. "
+    asked = Mock(side_effect=AssertionError("no sign-in should start"))
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", asked)
+        with pytest.raises(CodexError, match=says):
+            store.login("2", "", None, None)
+    with pytest.raises(CodexError, match=says):
+        store.edit("2", "remove")
+    assert slot.read_bytes() == other and not store.journal.exists()
+    if owner == "unreadable":
+        return
+    # What the message says to do works.
+    signin(monkeypatch, store, chat("three", refresh="own"), target=number.strip() or None)
+    assert signin(monkeypatch, store, chat("two", refresh="fresh"), target="2").uid == pair[1].uid
+
+
+def test_the_only_copy_is_checked_again_after_the_sign_in(store, pair, monkeypatch):
+    slot, other = slot_login(store, pair[1]), chat("three", refresh="only-copy")
+    real = Store._register
+
+    def register(self, *args, **kwargs):
+        slot.write_bytes(other)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "_register", register)
+    with pytest.raises(CodexError, match="holds the only saved login"):
+        signin(monkeypatch, store, chat("two", refresh="fresh"), target="2")
+    assert slot.read_bytes() == other
+
+
+def test_remove_a_slot_with_a_login_that_is_saved_elsewhere(store, pair, monkeypatch):
+    slot = slot_login(store, pair[1])
+    slot.write_bytes(chat("one", refresh="newer"))
+    # Stopped before the login was deleted: nothing happened yet, and the next command goes on.
+    store._record_edit(pair[1], "remove")
+    with store.locked():
+        assert len(store.accounts) == 2 and not store.journal.exists()
+    store.edit("2", "remove")
+    assert not slot.exists() and Login.read(store.home).raw == chat("one")
+    with store.locked():
+        assert [a.uid for a in store.accounts] == [pair[0].uid]
+
+
+def test_rotation_passes_over_a_slot_with_another_accounts_login(store, pair, monkeypatch):
+    third = signin(monkeypatch, store, chat("three"), "third")
+    slot_login(store, pair[1]).write_bytes(chat("one", refresh="newer"))
+    assert store.switch().uid == third.uid
+    assert [a.uid for a in store.skipped] == [pair[1].uid]
+
+
+def test_remove_question_tells_accounts_with_one_email_apart(store, pair, monkeypatch):
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda text: asked.append(text) or "n")
+    invoke(monkeypatch, "codex", "remove", "office")
+    assert asked == ["Remove Codex Account-2 (office, same@example.test [two])? [y/N] "]
+
+
 def test_threshold_and_priority(store, pair, monkeypatch, capsys):
     def index():
         return {row["number"]: row for row in json.loads(store.index.read_text())}

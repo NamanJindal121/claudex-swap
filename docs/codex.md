@@ -39,7 +39,7 @@ Slots and aliases are local to each provider. Use a number, alias, or exact emai
 | `cswap codex disable 2` / `enable 2` | Skip or include that slot during manual rotation. |
 | `cswap codex threshold 2 85` / `priority 2 100` | Set one account's [auto-switch](#auto-switching) line or tier. `--unset` clears it. Without an account, lists them. |
 | `cswap codex alias 2 work` | Name or rename a login. Use `alias 2 --unset` to clear it. |
-| `cswap codex login 2` | Sign in again to the same inactive account and workspace. |
+| `cswap codex login 2` | Sign in again to the same inactive account and workspace. If the slot holds another account's login, it is replaced, unless that is the only one saved for that account. |
 | `cswap codex run work -- exec "Summarize the tests"` | Run an inactive login without changing the live login. |
 | `cswap codex remove 2` | Forget an inactive login after confirmation. Does not revoke access or delete conversations. |
 
