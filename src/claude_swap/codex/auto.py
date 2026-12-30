@@ -14,11 +14,13 @@ prints. The last switch and an unfinished restart are kept in ``.cswap/autoswitc
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,12 +42,15 @@ from .rank import EAGER, binding, candidates, departure, line, rank, weekly_rese
 from .store import Store, _lock
 from .views import ALL_WINDOWS, REUSE_S, availability, limits, snapshot
 
+_logger = logging.getLogger("claude-swap")
+
 # While the active account is under its line, readings this old are enough to see
 # whether another one is worth a closer look.
 _ROUGH_REUSE_S = 600
 _ASK_AGAIN_S = 15  # how often a waiting switch checks whether Codex is idle
 _NOTICE_S = 600  # a notice outlives an engine that was killed by this much at most
 _RESTART_TRIES = 2
+FINISHING = "Finishing the Codex switch and its server restart. Press Ctrl-C again to leave now"
 
 
 @dataclass(frozen=True)
@@ -108,12 +113,25 @@ def switch_now(target: dict) -> None:
     _notice_path().unlink(missing_ok=True)
 
 
+class _CannotSwitch(Exception):
+    """This account can't be switched to. Nothing was changed, and another one may work."""
+
+
+class _Stopped(Exception):
+    """``stop()`` came during a check, which gives up before it changes anything."""
+
+
 class CodexAutoSwitch:
+    """An exception from ``on_event`` is logged and dropped, as by Claude's engine.
+    A closed pipe also ends ``run``."""
+
     def __init__(self, settings: AutoSwitchSettings, on_event: Callable[[AutoSwitchEvent], None],
                  *, dry_run: bool = False) -> None:
         self.settings = settings
         self.dry_run = dry_run
-        self._emit = on_event
+        self._on_event = on_event
+        self._output_gone = False
+        self._changing = threading.Lock()  # held during a switch and its restart
         self._stop = threading.Event()
         self._woken = threading.Event()  # ends a pause: to stop, or to check again now
         self._waiting = False
@@ -124,6 +142,9 @@ class CodexAutoSwitch:
         self._waiting, self._reset_ts = False, None
         try:
             return self._tick()
+        except _Stopped:
+            self._emit(NoSwitchEvent(reason="engine-stopped", detail="this check was stopped before it finished"))
+            return TickOutcome.NO_ACTION
         except LockError:
             self._emit(NoSwitchEvent(reason="busy", detail="another command is using the Codex accounts"))
             return TickOutcome.NO_ACTION
@@ -136,15 +157,45 @@ class CodexAutoSwitch:
     def run(self) -> None:
         """Tick until ``stop``."""
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._output_gone:
                 self.tick()
                 self._pause()
         finally:
             self._no_longer_waiting()
 
     def stop(self) -> None:
+        """Ask ``run`` to end. A check gives up at its next step, but a switch that
+        has begun is finished, with its restart."""
         self._stop.set()
         self._woken.set()
+
+    def finish(self, on_wait: Callable[[], None]) -> None:
+        """After ``stop``: return once nothing is half done. Calls ``on_wait`` if that
+        takes a while. Replies in progress can hold a restart up for a minute or more."""
+        if self._changing.acquire(timeout=1):
+            return
+        on_wait()
+        while not self._changing.acquire(timeout=0.5):  # Windows: no Ctrl-C while it waits
+            pass
+
+    @contextmanager
+    def _change(self, store: Store):
+        with self._changing, _lock(store.root / ".autoswitch.lock"):
+            self._check_stop()
+            yield
+
+    def _check_stop(self) -> None:
+        if self._stop.is_set():
+            raise _Stopped
+
+    def _emit(self, event: AutoSwitchEvent) -> None:
+        try:
+            self._on_event(event)
+        except Exception as exc:
+            if isinstance(exc, BrokenPipeError):
+                self._output_gone = True
+                self._woken.set()
+            _logger.warning("Codex auto-switch event not shown: %s", exc)
 
     def wake(self) -> None:
         """Check again now."""
@@ -155,7 +206,9 @@ class CodexAutoSwitch:
 
     def _tick(self) -> TickOutcome:
         store = Store()
+        self._check_stop()
         view = snapshot(status=True, internal=True, reuse_s=REUSE_S, ask_proxy=False)
+        self._check_stop()
         if view.get("error"):
             raise CodexError(view["error"])
         if not view["accounts"]:
@@ -191,6 +244,7 @@ class CodexAutoSwitch:
         found = []
         for reuse_s in (_ROUGH_REUSE_S, REUSE_S) if trigger == eager else (REUSE_S,):
             rows = snapshot(internal=True, reuse_s=reuse_s, ask_proxy=False)["accounts"]
+            self._check_stop()
             now_active = next((row for row in rows if row["active"]), None)
             if not now_active or now_active["uid"] != active["uid"]:
                 self._emit(NoSwitchEvent(reason="account-changed"))
@@ -202,7 +256,7 @@ class CodexAutoSwitch:
             if not found:
                 self._no_longer_waiting()
                 return self._nowhere_to_go(rows, active, trigger)
-        return self._switch(store, active, found[0], trigger)
+        return self._switch(store, active, found, trigger)
 
     def _below(self, active: dict) -> TickOutcome:
         window = binding(active, self.settings)
@@ -245,8 +299,9 @@ class CodexAutoSwitch:
         self._emit(AllExhaustedEvent(earliest_reset_at=resets_at))
         return TickOutcome.BLOCKED
 
-    def _switch(self, store: Store, active: dict, target: dict, trigger: str) -> TickOutcome:
-        event = SwitchEvent(trigger=trigger, from_ref=_ref(active), to_ref=_ref(target), dry_run=self.dry_run)
+    def _switch(self, store: Store, active: dict, found: list[dict], trigger: str) -> TickOutcome:
+        """Switch to the best account in ``found`` that can be switched to."""
+        target = found[0]
         work = activity()
         if work and work.running:
             if self.dry_run:
@@ -255,15 +310,25 @@ class CodexAutoSwitch:
                 return TickOutcome.BLOCKED
             return self._wait(target, work, f"Waiting to switch to {target['label']}")
         if self.dry_run:
-            self._emit(event)
+            self._emit(self._switch_event(active, target, trigger))
             return TickOutcome.SWITCHED
+        for target in found:
+            try:
+                return self._switch_to(store, active, target, trigger)
+            except _CannotSwitch as exc:
+                self._emit(ErrorEvent(
+                    message=f"Account-{target['number']} ({target['label']}) can't be switched to: {exc}"))
+        return TickOutcome.ERROR
+
+    def _switch_event(self, active: dict, target: dict, trigger: str) -> SwitchEvent:
+        return SwitchEvent(trigger=trigger, from_ref=_ref(active), to_ref=_ref(target), dry_run=self.dry_run)
+
+    def _switch_to(self, store: Store, active: dict, target: dict, trigger: str) -> TickOutcome:
         path = self._state_path(store)
-        with _lock(store.root / ".autoswitch.lock"):
+        with self._change(store):
             before = _read(path)
             if trigger != "at-limit" and self._in_cooldown(before):
                 self._emit(NoSwitchEvent(reason="cooldown"))
-                return TickOutcome.NO_ACTION
-            if self._stop.is_set():  # while Codex answered
                 return TickOutcome.NO_ACTION
             # Saved before the switch, so that the next run can finish a restart this one couldn't.
             atomic_write_json(path, {
@@ -272,15 +337,18 @@ class CodexAutoSwitch:
                 "restart": {"uid": target["uid"], "tries": 0}})
             try:
                 store.switch(target["number"], expected=target["uid"])
-            except BaseException:
-                atomic_write_json(path, before)
+            except BaseException as exc:
+                if not store.switched:  # else the restart is still due
+                    atomic_write_json(path, before)
+                    if isinstance(exc, CodexError):
+                        raise _CannotSwitch(exc) from None
                 raise
             if not store.switched:
                 atomic_write_json(path, before)
                 self._emit(NoSwitchEvent(reason="already-active"))
                 return TickOutcome.NO_ACTION
             self._no_longer_waiting()
-            self._emit(event)
+            self._emit(self._switch_event(active, target, trigger))
             self._restart(path, target)
         return TickOutcome.SWITCHED
 
@@ -290,7 +358,7 @@ class CodexAutoSwitch:
         restart = _read(path).get("restart")
         if not restart:
             return None
-        with _lock(store.root / ".autoswitch.lock"):
+        with self._change(store):
             if restart["uid"] == active["uid"]:
                 return self._restart(path, active)
             self._save_restart(path, None)

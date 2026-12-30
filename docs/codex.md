@@ -59,7 +59,7 @@ cswap codex auto                         # or run it for Codex only, whatever th
 cswap codex auto --dry-run               # report, but never switch
 ```
 
-`cswap codex auto` also takes `--once` and `--json`, with the exit codes of `cswap auto`. In `cswap auto --once`, the exit code is always Claude's.
+`cswap codex auto` also takes `--once` and `--json`, with the exit codes of `cswap auto`. In `cswap auto --once`, the exit code is always Claude's. The first Ctrl-C lets a switch and its server restart finish. A second one leaves at once, and the next start finishes the restart.
 
 The dashboard's auto-switch page (`g`) covers both services. It starts in dry-run, except with `cswap tui --auto`: that turns Claude's switching on at once, and Codex's too if `codex.autoSwitch` is on. `l` turns Claude's switching on and `o` turns Codex's on, each after a confirmation, and both stop when you leave the page.
 

@@ -1,7 +1,10 @@
 """Codex auto-switching: when it switches, when it must not, and what it says."""
 
 import json
+import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 from unittest.mock import Mock
@@ -15,7 +18,8 @@ from claude_swap.codex.auth import Login
 from claude_swap.codex.rank import rank
 from claude_swap.settings import AutoSwitchSettings
 from claude_swap.usage_store import UsageEntry
-from tests.test_codex import chat, invoke, pair, store, used  # noqa: F401
+from claude_swap.codex.store import Store
+from tests.test_codex import chat, invoke, pair, signin, store, used  # noqa: F401
 
 IDLE = Activity()
 TURN = Activity(replies=("a reply is still running in ~/work",))
@@ -390,3 +394,127 @@ def test_codex_auto_runs_without_the_setting(engine, monkeypatch, capsys):
         invoke(monkeypatch, "codex", "auto", "--once", "--json", "--threshold", "60", "--weekly-threshold", "97")
     poll = json.loads(capsys.readouterr().out.splitlines()[0])
     assert (poll["event"], poll["threshold"], poll["weeklyThreshold"]) == ("codex-poll", 60.0, 97.0)
+
+
+def test_passes_over_an_account_that_cannot_be_switched_to(engine, store, pair, monkeypatch):  # noqa: F811
+    third = signin(monkeypatch, store, chat("three", "someone"), "third")
+    readings = {pair[0].workspace: used(95, 0), pair[1].workspace: used(0, 0), third.workspace: used(5, 0)}
+    monkeypatch.setattr(views, "fetch_usage", lambda login: readings[login.workspace])
+    monkeypatch.setattr(auto, "activity", lambda: None)
+    real = Store._profile_locks
+
+    def broken(self, *uids):
+        if pair[1].uid in uids and pair[0].uid in uids:
+            raise CodexError("its folder can't be used")
+        return real(self, *uids)
+
+    monkeypatch.setattr(Store, "_profile_locks", broken)
+    assert engine.tick() is TickOutcome.SWITCHED
+    assert engine.active() == third.uid
+    assert [event.human() for event in engine.events if event.kind == "error"] == [
+        "error: Account-2 (office) can't be switched to: its folder can't be used (will retry)"]
+
+
+def test_a_failed_restart_does_not_move_on_to_another_account(engine, store, pair, monkeypatch):  # noqa: F811
+    signin(monkeypatch, store, chat("three", "someone"), "third")
+    readings = {pair[0].workspace: used(95, 0), pair[1].workspace: used(0, 0)}
+    monkeypatch.setattr(views, "fetch_usage", lambda login: readings.get(login.workspace, used(5, 0)))
+    monkeypatch.setattr(auto, "activity", lambda: IDLE)
+    engine.restart.side_effect = CodexError("may be stopped")
+    assert engine.tick() is TickOutcome.ERROR
+    assert engine.active() == pair[1].uid
+
+
+@pytest.mark.parametrize("due", [True, False])
+def test_a_stopped_engine_changes_nothing(engine, store, pair, monkeypatch, due):  # noqa: F811
+    state = {"restart": {"uid": pair[0].uid, "tries": 0}} if due else {}
+    (store.root / "autoswitch.json").write_text(json.dumps(state))
+
+    def stopped_meanwhile(_login):
+        engine.stop()
+        return used(100, 0)
+
+    monkeypatch.setattr(views, "fetch_usage", stopped_meanwhile)
+    monkeypatch.setattr(auto, "activity", lambda: IDLE)
+    assert engine.tick() is TickOutcome.NO_ACTION
+    assert engine.events[-1].reason == "engine-stopped"
+    assert engine.active() == pair[0].uid and json.loads((store.root / "autoswitch.json").read_text()) == state
+    engine.restart.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["switch", "restart"])
+def test_an_interrupted_restart_is_finished_by_the_next_start(engine, store, pair, monkeypatch, change):  # noqa: F811
+    """Ctrl-C a second time, right after the login was replaced or during the restart."""
+    if change == "restart":
+        engine.restart.side_effect = KeyboardInterrupt
+    else:
+        real = Store.switch
+
+        def switch(self, *args, **kwargs):
+            real(self, *args, **kwargs)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(Store, "switch", switch)
+    with pytest.raises(KeyboardInterrupt):
+        engine.check(used(100, 0), used(0, 0), IDLE, IDLE)
+    assert engine.active() == pair[1].uid
+    assert not engine._changing.locked()
+    engine.restart.reset_mock(side_effect=True)
+    engine.check(used(100, 0), used(0, 0), IDLE)
+    engine.restart.assert_called_once_with(pair[1].uid)
+
+
+def test_a_closed_pipe_ends_the_loop_but_not_a_switch(engine, pair, monkeypatch):  # noqa: F811
+    def closed(_event):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    engine._on_event = closed
+    monkeypatch.setattr(views, "fetch_usage",
+                        lambda login: used(100, 0) if login.workspace == pair[0].workspace else used(0, 0))
+    monkeypatch.setattr(auto, "activity", lambda: None)
+    worker = threading.Thread(target=engine.run, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive() and engine.active() == pair[1].uid
+
+
+STAND_IN = """
+import signal, sys, time
+from claude_swap.autoswitch import TickOutcome
+from claude_swap.codex import auto, cli, store
+def tick(self):
+    try:
+        with self._change(store.Store()):
+            print("switching", flush=True)
+            time.sleep(float(sys.argv[1]))
+            print("done", flush=True)
+            return TickOutcome.SWITCHED
+    except auto._Stopped:
+        return TickOutcome.NO_ACTION
+auto.CodexAutoSwitch.tick = tick
+cli.main(["auto", *sys.argv[2:]], "cswap")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends a real SIGINT")
+@pytest.mark.parametrize("seconds, args, signals, code, says", [
+    (4, (), 1, 0, ["done", "Finishing the Codex switch", "stopped"]),
+    (2, ("--once",), 1, 0, ["done"]),
+    (60, (), 2, 130, ["Finishing the Codex switch", "stopped"]),
+    (60, ("--once",), 2, 130, ["stopped"]),
+])
+def test_the_first_ctrl_c_finishes_a_switch_and_the_second_leaves(store, seconds, args, signals, code, says):  # noqa: F811
+    program = subprocess.Popen(
+        [sys.executable, "-c", STAND_IN, str(seconds), *args], stdout=subprocess.PIPE, text=True,
+        env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), PYTHONUNBUFFERED="1"))
+    try:
+        while "switching" not in program.stdout.readline():
+            assert program.poll() is None
+        for _ in range(signals):
+            program.send_signal(signal.SIGINT)
+            time.sleep(2)
+        out, _ = program.communicate(timeout=20)
+    finally:
+        program.kill()
+    assert program.returncode == code
+    assert all(text in out for text in says) and ("done" in out) == ("done" in says)
