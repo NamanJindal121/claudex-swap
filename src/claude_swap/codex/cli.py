@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import warnings
+from contextlib import suppress
 
 from claude_swap import paths
 from claude_swap.exceptions import ClaudeSwitchError
@@ -163,16 +166,57 @@ def show_event(event, as_json: bool) -> None:
 
 
 def _auto(args: argparse.Namespace) -> None:
-    from .auto import CodexAutoSwitch
+    from .auto import FINISHING, CodexAutoSwitch, TickOutcome
 
     engine = CodexAutoSwitch(merged_with_cli(load_settings(paths.get_backup_root()), args),
                              lambda event: show_event(event, args.json), dry_run=args.dry_run)
-    if args.once:
-        sys.exit(engine.tick().value)
-    signal.signal(signal.SIGTERM, lambda *_: engine.stop())
-    if not args.json:
-        print(dimmed("Codex auto-switch running. It switches only while Codex is idle. Ctrl-C to stop"))
-    engine.run()
+    signals: dict[int, float] = {}
+
+    def on_signal(number: int, _frame) -> None:
+        """The first one lets a switch finish. Another one ends it at once, except
+        that `timeout` sends its SIGTERM twice in a row."""
+        now = time.monotonic()
+        if number in signals and (number == signal.SIGINT or now - signals[number] >= 1):
+            raise KeyboardInterrupt(number)
+        signals.setdefault(number, now)
+        engine.stop()
+
+    def say(text: str) -> None:
+        with suppress(OSError):
+            print(dimmed(text), file=sys.stderr if args.json else sys.stdout, flush=True)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    try:
+        if args.once:
+            outcome = engine.tick()
+            stopped = signals and outcome is TickOutcome.NO_ACTION
+            _exit(128 + next(iter(signals)) if stopped else outcome.value)
+        if not args.json:
+            say("Codex auto-switch running. It switches only while Codex is idle. Ctrl-C to stop")
+        # Not on this thread, which Python interrupts to handle a signal.
+        worker = threading.Thread(target=engine.run, daemon=True)
+        worker.start()
+        while worker.is_alive() and not signals:
+            worker.join(0.2)
+        engine.finish(lambda: say(FINISHING))
+        worker.join(1)  # time to clear its notice
+        if signal.SIGINT in signals:
+            say("\nAuto-switch stopped")
+        _exit(0)
+    except KeyboardInterrupt as exc:
+        say("\nAuto-switch stopped")
+        _exit(128 + (exc.args[0] if exc.args else signal.SIGINT))
+
+
+def _exit(code: int) -> None:
+    """Leave without the error Python would add for text a closed pipe never took."""
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            stream.flush()
+        except OSError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(code)
 
 
 def _pick(strategy: str, as_json: bool) -> tuple[dict | None, dict]:

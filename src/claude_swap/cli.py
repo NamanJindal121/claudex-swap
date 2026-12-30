@@ -1502,12 +1502,12 @@ Defaults live in settings.json in the backup root; flags override them.
         with printing:
             show_event(event, args.json)
 
-    def _say_stopped():
+    def say(text: str) -> None:
         with contextlib.suppress(OSError):
-            print(
-                f"\n{dimmed('Auto-switch stopped')}",
-                file=sys.stderr if args.json else sys.stdout,
-            )
+            print(dimmed(text), file=sys.stderr if args.json else sys.stdout, flush=True)
+
+    def _say_stopped():
+        say("\nAuto-switch stopped")
 
     def exit_auto(code: int) -> None:
         # Text a failed write left buffered would make Python's exit flush exit 120.
@@ -1641,8 +1641,14 @@ Defaults live in settings.json in the backup root; flags override them.
         exit_auto(128 + (e.args[0] if e.args else signal.SIGINT))
     finally:
         if codex_thread:
+            from claude_swap.codex.auto import FINISHING
+
             codex_engine.stop()
-            codex_thread.join(1)  # time to clear its notice; a restart goes on by itself
+            try:
+                codex_engine.finish(lambda: say(FINISHING))
+                codex_thread.join(1)  # time to clear its notice
+            except KeyboardInterrupt as e:  # the restart goes on by itself
+                exit_auto(128 + (e.args[0] if e.args else signal.SIGINT))
 
 
 def _config_command(argv: list[str]) -> None:
