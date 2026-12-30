@@ -263,11 +263,31 @@ class AccountSnapshot:
     login_expires_at: float | None = None
     #: The account a Codex proxy uses (see ``codex.proxy``).
     proxy_active: bool = False
+    # Fingerprint (oauth.access_token_fingerprint) of the access token in the
+    # credential this snapshot read: the live login for the active slot, the
+    # stored copy for an idle one, also while the usage fetch goes by the own
+    # token of a live `cswap run` session.
+    access_token_fp: str | None = None
+    # The account id the account list records for the slot, "" for none.
+    account_uuid: str = ""
+    #: The account the optional ``cswap_pin`` package has pinned.
+    cloud_pinned: bool = False
 
     @property
     def display_tag(self) -> str:
         """Org tag for display: the org name, or 'personal'."""
         return self.org_name if self.org_name else "personal"
+
+    @property
+    def row(self) -> dict:
+        """This account in the account list's keys: what a confirmation that
+        shows it hands to remove or add-token as ``shown``."""
+        return {
+            "email": self.email,
+            "organizationName": self.org_name,
+            "organizationUuid": self.org_uuid,
+            "uuid": self.account_uuid,
+        }
 
 
 @dataclass(frozen=True)

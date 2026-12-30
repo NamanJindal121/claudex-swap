@@ -1,9 +1,10 @@
 """The Codex half of the auto-switch screen: its engine, mode badge and next accounts,
 and the switch for a proxy's own automatic switching.
 
-Like Claude's half it opens in dry-run, goes live only when confirmed, and stops
-when the screen is left. The screen owns the settings and the event log. The proxy's
-switch is different: it is saved on the proxy and stays as it is.
+Like Claude's half it opens in dry-run, goes live only when confirmed or started by
+`cswap tui --auto`, and stops when the screen is left. The screen owns the settings
+and the event log. The proxy's switch is different: it is saved on the proxy and
+stays as it is.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ class CodexAuto(Vertical):
         super().__init__(id=id)
         self.display = False
         self.engine: CodexAutoSwitch | None = None
+        self._live = False  # whether an engine starts live without asking
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="codex-title-row"):
@@ -44,8 +46,10 @@ class CodexAuto(Vertical):
             yield Static("Codex auto-switch · same thresholds, only while Codex is idle", id="codex-summary")
         yield Static(id="codex-candidates")
 
-    def begin(self) -> None:
-        """Called by the screen once its settings are loaded, which is after this is mounted."""
+    def begin(self, *, live: bool = False) -> None:
+        """Called by the screen once its settings are loaded, which is after this is mounted.
+        ``live``: asked for on the command line, so go live once accounts are listed."""
+        self._live = live
         self.watch(self.app, "codex_view", self.show_view)
         self.watch(self.app, "theme", lambda _: self.show_view(self.app.codex_view))
 
@@ -61,7 +65,7 @@ class CodexAuto(Vertical):
             self._stop()
             return
         if not self.engine:
-            self._start(dry_run=True)
+            self._start(dry_run=not self._live)
         # What the engine could pick, judged on the usage it accepts, and what needs a new sign-in.
         shown = [row for row in rows
                  if row["active"] or signed_out(row) and not row["disabled"] or not unusable(row)]
@@ -78,6 +82,7 @@ class CodexAuto(Vertical):
             self.app.push_screen(ConfirmModal(_LIVE, title="Go live with Codex", yes_label="Go live"),
                                  lambda confirmed: self._start(dry_run=False) if confirmed else None)
         else:
+            self._live = False
             self._start(dry_run=True)
 
     def _start(self, *, dry_run: bool) -> None:
