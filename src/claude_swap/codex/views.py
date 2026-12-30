@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +29,7 @@ from claude_swap import oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import USAGE_API_KEY, usage_failure_fields, usage_freshness_fields
 from claude_swap.models import AccountPolicy, AccountSnapshot, org_tag_shown
+from claude_swap.poll_policy import EXHAUSTED_INTERVAL_S
 from claude_swap.settings import load_settings, load_ui_settings
 from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 
@@ -160,8 +162,20 @@ def _settled(entry: UsageEntry, login: Login, reuse_s: float) -> str | None:
     if login.expired:
         return "login expired" if since_attempt < reuse_s else None
     if entry.last_error or entry.fetched_at is None or now - entry.fetched_at >= reuse_s:
-        return None
+        waits = reuse_s and not entry.last_error and entry.next_poll_at and now < entry.next_poll_at
+        return "ok" if waits else None
     return "ok" if entry.last_good else "unavailable"
+
+
+def _next_check(reading: dict | None, now: float) -> float | None:
+    """When to ask again about an account at its limit, as for Claude's: in ten minutes,
+    because a limit can be lifted early, or at its reset if that is sooner. None for others.
+    Until then the store lets decisions use the reading."""
+    row = {"usage": {"state": "ok"}, "entry": UsageEntry(last_good=reading, age_s=0.0)}
+    available = availability(row)
+    if available.state != "blocked":
+        return None
+    return min(now + EXHAUSTED_INTERVAL_S, available.resets_ts or math.inf)
 
 
 def _show(row: dict, state: str, entry: UsageEntry, note: str | None = None) -> None:
@@ -252,7 +266,8 @@ def _ask(pending: list[tuple[dict, Login]], cache: UsageStore, identities: dict)
     outcomes = {row["number"]: _outcome(reading) for (row, _), reading in zip(pending, readings)}
     now = time.time()
     with suppress(ClaudeSwitchError, OSError):
-        cache.record(outcomes, identities, claims)
+        cache.record(outcomes, identities, claims, {
+            number: (_next_check(outcome.usage, now), None) for number, outcome in outcomes.items()})
     stored = cache.entries(identities)
     for (row, _), reading in zip(pending, readings):
         outcome, entry = outcomes[row["number"]], stored[row["number"]]

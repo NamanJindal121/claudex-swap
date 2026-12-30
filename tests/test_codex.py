@@ -1264,6 +1264,46 @@ def test_token_status_names_each_login_without_its_token(store, pair, server, mo
         invoke(monkeypatch, "codex", "list", "--token-status", "--json")
 
 
+def test_an_account_at_its_limit_is_asked_every_ten_minutes_and_at_its_reset(store, pair, monkeypatch):
+    start = clock = float(int(time.time()))
+    readings = {"one": used(100, 20, reset=start + 4 * 3600), "two": used(100, 20, reset=start + 900)}
+    asked = {"one": [], "two": []}
+
+    def fetch(login):
+        asked[login.workspace].append(round((clock - start) / 60))
+        return readings[login.workspace]
+
+    monkeypatch.setattr(views, "fetch_usage", fetch)
+    monkeypatch.setattr(views.time, "time", lambda: clock)
+    for path in (store.home / "auth.json", store.profile(pair[1].uid) / "auth.json"):
+        path.write_bytes(chat("one" if path.parent == store.home else "two", expires=int(start) + 9000))
+    for minute in range(25):
+        clock = start + minute * 60
+        if minute == 15:
+            readings["two"] = used(0, 20, reset=start + 5 * 3600)
+        rows = views.snapshot(reuse_s=60, internal=True)["accounts"]
+        # The reading decides until the next check: it never turns into "unknown" meanwhile.
+        assert [views.availability(row).state for row in rows] == [
+            "blocked", "blocked" if minute < 15 else "usable"]
+    assert asked["one"] == [0, 10, 20]
+    assert asked["two"] == [0, 10, *range(15, 25)]
+    views.snapshot()  # `cswap codex list` and a refresh in the dashboard
+    assert asked["one"] == [0, 10, 20, 24]
+
+
+@pytest.mark.parametrize("reading", [used(99, 0), used(0), used(0, scoped=[
+    {"name": "Spark", "usedPercent": 100, "seconds": 18000, "resetAt": None}])])
+def test_other_accounts_are_asked_every_minute(store, pair, monkeypatch, reading):
+    start = clock = time.time()
+    fetch = Mock(return_value=reading)
+    monkeypatch.setattr(views, "fetch_usage", fetch)
+    monkeypatch.setattr(views.time, "time", lambda: clock)
+    for minute in range(3):
+        clock = start + minute * 60
+        views.snapshot(reuse_s=60)
+    assert fetch.call_count == 6
+
+
 def test_reused_slot_never_shows_the_previous_account(store, pair, server, monkeypatch):
     assert states() == ["ok", "ok"]
 
