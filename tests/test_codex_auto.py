@@ -1,6 +1,7 @@
 """Codex auto-switching: when it switches, when it must not, and what it says."""
 
 import json
+import signal
 import threading
 import time
 from unittest.mock import Mock
@@ -346,6 +347,34 @@ def test_cswap_auto_includes_codex_only_when_turned_on(
     assert exit_info.value.code == 2  # always Claude's outcome
     kinds = [json.loads(line)["event"] for line in capsys.readouterr().out.splitlines()]
     assert kinds == ["no-switch"] + (["codex-no-switch"] if runs else [])
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_a_signal_to_cswap_auto_reaches_the_codex_engine(
+    store, monkeypatch, once,  # noqa: F811
+):
+    from claude_swap import autoswitch
+
+    invoke(monkeypatch, "config", "set", "codex.autoSwitch", "on")
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
+    codex = Mock()
+    monkeypatch.setattr(auto, "CodexAutoSwitch", Mock(return_value=codex))
+
+    def interrupted(self):
+        signal.raise_signal(signal.SIGINT)
+        codex.stop.assert_called_once_with()
+        return autoswitch.TickOutcome.NO_ACTION
+
+    monkeypatch.setattr(autoswitch.AutoSwitchEngine, "tick", interrupted)
+    before = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            invoke(monkeypatch, "auto", *(["--once"] if once else []))
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+    assert exit_info.value.code == (130 if once else 0)
+    codex.tick.assert_not_called()
 
 
 def test_codex_auto_runs_without_the_setting(engine, monkeypatch, capsys):

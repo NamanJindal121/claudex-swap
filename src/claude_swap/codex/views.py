@@ -595,7 +595,7 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
     """The accounts for a person to read. ``beside`` is the usage of the Claude
     accounts printed above them, for bars that line up."""
     from claude_swap.switcher import (
-        _usable_in, _usage_entry_lines, account_heading, fit_usage_layout, status_heading,
+        _usable_in, _usage_entry_lines, _with_own_line, account_heading, fit_usage_layout, status_heading,
     )
 
     lines = [printer.bold_accent("Codex")]
@@ -640,7 +640,8 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
                 usable_in=_usable_in(availability(row), time.time()) if usable_first else None,
                 proxy=acc.proxy_active,
             ))
-        for line in _usage_entry_lines(acc.usage, account_num=acc.number, layout=layout):
+        own = _with_own_line(layout, acc.policy)
+        for line in _usage_entry_lines(acc.usage, account_num=acc.number, layout=own):
             lines.append(" " * indent + line)
         if token_status and (line := _token_status(Store(), row)):
             lines.append(f"{' ' * indent}{printer.dimmed('•')} {printer.muted(line)}")

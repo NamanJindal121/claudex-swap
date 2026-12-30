@@ -975,6 +975,18 @@ def used(*percents, reset=None, seconds=(18000, 604800), **extra):
         for percent, length in zip(percents, seconds)], **extra}
 
 
+def test_list_marks_each_account_at_its_own_threshold(store, pair, monkeypatch, capsys):
+    from claude_swap import printer
+
+    monkeypatch.setattr(views, "fetch_usage", lambda login: used(10, 10))
+    monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
+    monkeypatch.setattr(printer, "colors_enabled", lambda: False)
+    store.edit("2", "threshold", "50")
+    invoke(monkeypatch, "codex", "list")
+    rows = [line.split("┃")[0] for line in capsys.readouterr().out.splitlines() if "5h:" in line]
+    assert len(rows) == 2 and len(rows[0]) > len(rows[1])
+
+
 def test_threshold_and_priority(store, pair, monkeypatch, capsys):
     def index():
         return {row["number"]: row for row in json.loads(store.index.read_text())}

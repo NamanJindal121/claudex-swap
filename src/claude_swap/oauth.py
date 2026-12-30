@@ -130,7 +130,21 @@ def open_no_redirect(req: urllib.request.Request, timeout: float):
     own, the refresh came back as ``invalid_grant`` or with the second
     server's token, as that server answered.
     """
-    return _no_redirect_opener().open(req, timeout=timeout)
+    context = None
+    # A pinned session's environment sends the call through the pin's proxy,
+    # which re-signs the API host, and only its package knows what to trust
+    # there. Any other environment goes past the proxy. The token refresh goes
+    # to another host.
+    if req.host == "api.anthropic.com" and "CSWAP_PIN_PORT" in os.environ:
+        # It imports this module.
+        from claude_swap import pin
+
+        context = pin.ask("client_ssl_context")
+    if context is None:
+        return _no_redirect_opener().open(req, timeout=timeout)
+    return urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=context)
+    ).open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -328,6 +342,8 @@ class RefreshOutcome:
       token is dead and re-login is required
     - ``"no_refresh_token"`` — the stored credential carries no usable refresh
       token (also permanent for retry purposes)
+    - ``"foreign-lineage"``: the caller's ``condemned`` check confirmed these
+      bytes are another slot's grant; nothing was sent and nothing is struck
     - ``"transient"`` — network/server error; the token may still be valid
 
     ``token_account`` is the account identity the token endpoint optionally
@@ -360,7 +376,8 @@ class RefreshOutcome:
 
 
 def try_refresh_oauth_credentials(
-    credentials: str, timeout_s: float = 10.0
+    credentials: str, timeout_s: float = 10.0,
+    *, condemned: "Callable[[str], bool] | None" = None,
 ) -> RefreshOutcome:
     """Refresh an OAuth access token via direct token endpoint POST.
 
@@ -370,6 +387,9 @@ def try_refresh_oauth_credentials(
 
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
+
+    ``condemned``, when given, is asked about the credential's fingerprint
+    right before the POST; ``True`` refuses with ``"foreign-lineage"``.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -385,6 +405,9 @@ def try_refresh_oauth_credentials(
     oauth = data.get("claudeAiOauth")
     if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
         return RefreshOutcome(None, "no_refresh_token")
+
+    if condemned is not None and condemned(credential_fingerprint(credentials)):
+        return RefreshOutcome(None, "foreign-lineage")
 
     try:
         body = json.dumps({
@@ -557,12 +580,11 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     ``GET /api/oauth/profile`` answers the one question the credential bytes
     can't: *whose* token is this. Returns ``{"uuid", "email",
     "organizationUuid"}`` or None on any failure — callers treat None as
-    "unresolvable", never as an error. The identity oracle is strictly
-    advisory (a switch proceeds pre-fix on None), so the boundary is strict
-    the other way: a response counts as resolved only when it carries a
-    non-empty string ``account.uuid`` — a response without a usable uuid,
-    including a schema change that renames it, is None, keeping that drift
-    on the fail-open path rather than silently degrading switches.
+    "unresolvable", never as an error. On None a switch judges the live
+    login by its bytes, and stashes it when that settles nothing. A response
+    counts as resolved only when it carries a non-empty string
+    ``account.uuid``: one without a usable uuid, including after a schema
+    change that renames it, is None.
     ``email``/``organizationUuid`` are optional (str-or-None); a uuid-only
     response *does* resolve, and classification decides whether such partial
     evidence is sufficient for each decision. Must not be called while any
@@ -1609,7 +1631,7 @@ def fetch_usage(access_token: str) -> dict | None:
 # `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
-    "login-unsaved", "live-login",
+    "login-unsaved", "foreign-lineage", "live-login",
 )
 
 

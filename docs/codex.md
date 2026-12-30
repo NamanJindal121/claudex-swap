@@ -61,7 +61,7 @@ cswap codex auto --dry-run               # report, but never switch
 
 `cswap codex auto` also takes `--once` and `--json`, with the exit codes of `cswap auto`. In `cswap auto --once`, the exit code is always Claude's.
 
-The dashboard's auto-switch page (`g`) covers both services. It starts in dry-run every time. `l` turns Claude's switching on and `o` turns Codex's on, each after a confirmation, and both stop when you leave the page.
+The dashboard's auto-switch page (`g`) covers both services. It starts in dry-run, except with `cswap tui --auto`: that turns Claude's switching on at once, and Codex's too if `codex.autoSwitch` is on. `l` turns Claude's switching on and `o` turns Codex's on, each after a confirmation, and both stop when you leave the page.
 
 - **When it switches, and where to.** By [Claude's rules](auto-switch.md), with the same `autoswitch` settings: strategy, both thresholds, cooldown, margin and interval. `--strategy`, `--threshold`, `--weekly-threshold`, `--cooldown` and `--interval` change them for one run. `consume-first` and `priority-consume-first` switch more often than the others, and each switch restarts Codex's server. Accounts that are disabled, need a new sign-in, use an API key or are open in `cswap codex run` are never picked. `autoswitch.model` and `includeApiKeyAccounts` don't apply to Codex.
 - **Per account.** `cswap codex threshold 2 85` gives one account its own switch line, and `cswap codex priority 2 100` ranks it for `priority-consume-first`. They work like [Claude's](auto-switch.md#per-account-threshold), survive a new sign-in and go away with the account. cswap 0.3.0 and older can't read the Codex account list while either is set. Clear them with `--unset` before you go back to such a version.
