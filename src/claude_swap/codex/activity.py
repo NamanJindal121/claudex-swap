@@ -140,6 +140,13 @@ class _Server:
             self._inbox.put(None)
 
 
+def auth_status(server: _Server) -> dict:
+    """The login a server uses. Codex renews one that is due before it answers. The
+    token is missing from the answer if its renewal was refused for good."""
+    server.open()
+    return server.call("getAuthStatus", includeToken=True, refreshToken=False)
+
+
 def _short(command: str) -> str:
     """A command for one line of text, without leading ``NAME=value`` pairs,
     which can hold secrets."""

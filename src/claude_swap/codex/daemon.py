@@ -10,10 +10,16 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
+import time
+from contextlib import suppress
 
-from . import CodexError, codex_home
-from .auth import Login
+from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.fsutil import atomic_write_text
+
+from . import CodexError, activity, codex_home
+from .auth import Login, same_account
 
 NOTE = (
     "Active marks the login on disk. The Codex server may still use the previous "
@@ -26,18 +32,49 @@ PROMPT = (
 # Codex 0.179.0 waits shutdownGraceSeconds for running turns (60 by default, 300 at
 # most), then stops and starts the server. Giving up before it does leaves none running.
 _RESTART_TIMEOUT_S = 400
+_ANSWER_S = 2
 _DETACHED = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
              else {"start_new_session": True})
 
 
 def may_be_stale() -> bool:
-    """A credential rename changes ctime even when it preserves mtime."""
+    """Whether the server may use another account than the one in auth.json. It doesn't
+    if it started after the file was last written. But a renewal writes the file too,
+    so ask an older server. Its answer holds until the server or the file changes."""
     home = codex_home()
-    sock = home / "app-server-control" / "app-server-control.sock"
+    sock = activity.socket_path(home)
     try:
-        return sock.is_socket() and sock.stat().st_ctime_ns <= (home / "auth.json").stat().st_ctime_ns
+        if not sock.is_socket():
+            return False
+        # A credential rename changes ctime even when it preserves mtime.
+        times = [sock.stat().st_ctime_ns, (home / "auth.json").stat().st_ctime_ns]
     except OSError:
         return False
+    if times[0] > times[1]:
+        return False
+    path = home / ".cswap" / "server.json"
+    try:
+        known = json.loads(path.read_bytes())
+        if known["times"] == times:
+            return known["stale"] is not False
+    except (OSError, ValueError, LookupError, TypeError):
+        pass
+    try:
+        stale = not _uses(Login.read(home))
+    except (CodexError, OSError, ValueError, LookupError, TypeError, AttributeError, queue.Empty):
+        return True
+    with suppress(ClaudeSwitchError, OSError):
+        atomic_write_text(path, json.dumps({"times": times, "stale": stale}), follow_symlinks=False)
+    return stale
+
+
+def _uses(login: Login) -> bool:
+    """Whether the server has the account of ``login``, maybe with older tokens."""
+    if not login.access or login.renewal_due:  # asking could make Codex renew it
+        raise ValueError("not asked")
+    with activity._Server(time.monotonic() + _ANSWER_S) as server:
+        token = activity.auth_status(server)["authToken"]
+    return token == login.access or same_account(token, login.access)
 
 
 def running() -> bool:

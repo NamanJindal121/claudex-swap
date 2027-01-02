@@ -49,6 +49,15 @@ def _claims(token: str) -> dict:
         return {}
 
 
+def same_account(one: str | None, other: str | None) -> bool:
+    """Whether two access tokens name the same user and workspace."""
+    def account(token: str | None) -> tuple:
+        auth = _claims(token or "").get("https://api.openai.com/auth") or {}
+        return auth.get("chatgpt_user_id"), auth.get("chatgpt_account_id")
+
+    return all(account(one)) and account(one) == account(other)
+
+
 def _digest(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 

@@ -1182,7 +1182,8 @@ def test_a_slot_with_another_accounts_login_can_be_repaired(store, pair, monkeyp
     """Signing in as someone else inside ``cswap codex run`` leaves one there."""
     slot = slot_login(store, pair[1])
     if copy == "saved":
-        third = signin(monkeypatch, store, chat("three"), "third")
+        saved = chat("three")
+        third = signin(monkeypatch, store, saved, "third")
         slot.write_bytes(chat("three", refresh="newer"))
     else:
         slot.write_bytes(chat("one", refresh="newer"))
@@ -1194,7 +1195,7 @@ def test_a_slot_with_another_accounts_login_can_be_repaired(store, pair, monkeyp
     assert signin(monkeypatch, store, fresh, target="2").uid == pair[1].uid
     assert slot.read_bytes() == fresh
     if copy == "saved":
-        assert slot_login(store, third).read_bytes() == chat("three")
+        assert slot_login(store, third).read_bytes() == saved
     assert store.switch("2").uid == pair[1].uid
 
 
@@ -1242,14 +1243,14 @@ def test_the_only_copy_is_checked_again_after_the_sign_in(store, pair, monkeypat
 
 
 def test_remove_a_slot_with_a_login_that_is_saved_elsewhere(store, pair, monkeypatch):
-    slot = slot_login(store, pair[1])
+    slot, live = slot_login(store, pair[1]), Login.read(store.home)
     slot.write_bytes(chat("one", refresh="newer"))
     # Stopped before the login was deleted: nothing happened yet, and the next command goes on.
     store._record_edit(pair[1], "remove")
     with store.locked():
         assert len(store.accounts) == 2 and not store.journal.exists()
     store.edit("2", "remove")
-    assert not slot.exists() and Login.read(store.home).raw == chat("one")
+    assert not slot.exists() and Login.read(store.home) == live
     with store.locked():
         assert [a.uid for a in store.accounts] == [pair[0].uid]
 
@@ -2009,6 +2010,68 @@ def test_interactive_restart_is_opt_in(store, pair, monkeypatch, capsys, answer,
     else:
         restart.assert_not_called()
         assert "--no-daemon" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows can't tell the age of the server")
+def test_server_note_only_when_it_may_have_another_account(store, pair, monkeypatch):
+    def login(workspace, lasts=3600):
+        doc = json.loads(chat(workspace))
+        doc["tokens"]["access_token"] = jwt(exp=int(time.time()) + lasts, **{"https://api.openai.com/auth": {
+            "chatgpt_user_id": "user", "chatgpt_account_id": workspace}})
+        return json.dumps(doc).encode()
+
+    asked = []
+    held = Login.parse(login("one")).access
+
+    class Server:
+        def __init__(self, until):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def open(self):
+            if held is OSError:
+                raise OSError
+
+        def call(self, *_args, **_params):
+            asked.append(held)
+            return {"authToken": held}
+
+    def noted():
+        return "warning" in views.snapshot()
+
+    def write(raw):
+        time.sleep(0.02)  # the clock of file times is coarse
+        (store.home / "auth.json").write_bytes(raw)
+
+    socket = store.home / "socket"
+    monkeypatch.setattr(views, "fetch_usage", lambda _: used(1, 2))
+    monkeypatch.setattr(activity, "_Server", Server)
+    monkeypatch.setattr(activity, "socket_path", lambda home: socket)
+    monkeypatch.setattr(type(socket), "is_socket", type(socket).is_file)
+    assert not noted()  # no server
+    write(login("one"))
+    time.sleep(0.02)
+    socket.touch()
+    assert not noted() and not asked  # the server has read this file
+    write(login("one", lasts=7200))
+    assert not noted() and not noted() and len(asked) == 1  # a renewal
+    invoke(monkeypatch, "codex", "switch", "2", "--json")
+    assert noted() and noted() and len(asked) == 2
+    held = None  # signed out, or its login was refused
+    write(login("two"))
+    assert noted() and len(asked) == 3
+    held = OSError  # no answer
+    write(login("two"))
+    assert noted() and noted()
+    held = Login.parse(login("two")).access
+    assert not noted() and len(asked) == 4
+    write(login("two", lasts=60))  # asking now could start a renewal
+    assert noted() and len(asked) == 4
 
 
 @pytest.mark.parametrize("stale", [False, True])
