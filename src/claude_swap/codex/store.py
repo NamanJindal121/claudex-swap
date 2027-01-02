@@ -30,12 +30,14 @@ from claude_swap.locking import FileLock
 from claude_swap.models import normalize_account_priority, normalize_account_threshold
 from claude_swap.process_detection import is_pid_alive
 
-from . import CodexError, codex_home, refresh, running
+from . import CodexError, by_codex, codex_home, refresh, running
 from .auth import Login, check_storage, read_config
 
 # How long a switch waits for a renewal that Codex may have started. It usually takes
 # about a second. Codex 0.179.0 gives up after 45, too long to hold up a switch.
 _RENEWAL_WAIT_S = 5
+# Before Codex is asked again to renew the login in use, which can mean starting it.
+_ASK_AGAIN_S = 300
 
 
 @dataclass
@@ -565,7 +567,8 @@ class Store:
 
     def _last_renewal(self, login: Login) -> dict:
         """What the last try to renew exactly this login left behind: ``dead``,
-        ``retryAt``, or ``renewed``, the new login if it isn't saved yet."""
+        ``retryAt``, ``openCodex`` if it was left to a Codex that is open, or
+        ``renewed``, the new login if it isn't saved yet."""
         path = self.profile(login.uid) / "renewal.json"
         last = _read_json(path) if path.exists() else None
         if isinstance(last, dict) and last.get("login") == hashlib.sha256(login.raw).hexdigest():
@@ -579,6 +582,10 @@ class Store:
     def is_unsaved(self, login: Login) -> bool:
         """Whether this login was renewed, but the new one isn't in its place yet."""
         return self._renewal_left(login, "renewed")
+
+    def is_left_to_codex(self, login: Login) -> bool:
+        """Whether this login in use wasn't renewed because a separate Codex is open."""
+        return self._renewal_left(login, "openCodex")
 
     def _renewal_left(self, login: Login, key: str) -> bool:
         try:
@@ -628,10 +635,11 @@ class Store:
         return new
 
     def renew(self, seen: Login) -> Login | None:
-        """Renew a saved login. None means it was left alone or try again later.
+        """Renew an expired login. None means it was left alone or try again later.
 
-        Never the login in use: Codex holds it in memory and takes no lock while
-        it renews, so a renewal here could spend the token Codex is sending.
+        Codex renews the login in use, see ``by_codex``. It holds that one in memory and
+        takes no lock while it renews, so a renewal here could spend the token Codex
+        is sending.
 
         The refresh token is spent by the request, so its write locks stay held
         until the successor is saved. The index lock doesn't: other accounts
@@ -640,15 +648,19 @@ class Store:
         with ExitStack() as held:
             with self.locked():
                 check_storage(self.home)
-                live = Login.read(self.home)
-                if live and live.uid == seen.uid:
-                    return None
+                current = Login.read(self.home)
+                in_use = current is not None and current.uid == seen.uid
                 profile = self.profile(seen.uid)
                 _private_dir(profile)
-                self._idle(seen.uid)
-                # A switch needs this lock too, so the login stays a saved one.
-                # Someone else is on it: don't make the index wait for them.
-                held.enter_context(_auth_locks(profile, timeout=0))
+                if in_use:
+                    open_sessions = [running.find(self.profile(a.uid) / "run.pid") for a in self.accounts]
+                else:
+                    self._idle(seen.uid)
+                    # A switch needs this lock too, so the login stays a saved one.
+                    # Someone else is on it: don't make the index wait for them.
+                    held.enter_context(_auth_locks(profile, timeout=0))
+            if in_use:
+                return self._renew_in_use(seen, {s.pid for s in open_sessions if s and s.sure})
             login = self._saved(seen.uid)
             if not login or login.uid != seen.uid:
                 return None
@@ -674,6 +686,35 @@ class Store:
             with suppress(OSError):
                 self._note_renewal(login, renewed=raw.decode())
             return self._save_renewed(login, raw.decode())
+
+    def _renew_in_use(self, seen: Login, sessions: set[int]) -> Login | None:
+        """A switch meanwhile is safe: it waits for a renewal, see ``_catch_renewal``."""
+        with _lock(self.root / "renewal.lock", timeout=by_codex.WAIT_S):  # one question at a time
+            login = Login.read(self.home)
+            if not login or login.uid != seen.uid:
+                return None
+            if not login.expired:  # renewed meanwhile, or refused before its time
+                return login if login != seen else None
+            if not login.renewal_due:  # no refresh token
+                return None
+            last = self._last_renewal(login)
+            if last.get("dead"):
+                raise refresh.DeadLogin
+            if time.time() < last.get("retryAt", 0):
+                return None
+            self._note_renewal(login, retryAt=time.time() + _ASK_AGAIN_S)
+            try:
+                refused = by_codex.renew(login, _env(self.home), sessions)
+            except by_codex.OpenCodex:
+                self._note_renewal(login, openCodex=True)
+                return None
+            now = Login.read(self.home)
+            if now and now.uid == seen.uid and not now.expired:
+                return now
+            if refused and now == login:
+                self._note_renewal(login, dead=True)
+                raise refresh.DeadLogin
+            return None
 
     def run(self, target: str, args: list[str]) -> int:
         # Never interpret arbitrary subcommands or config overrides in a
