@@ -813,7 +813,8 @@ class CswapApp(App):
     def usage_label_width(self) -> int:
         """The label column of a page with a card for every account, Claude and Codex."""
         accounts = self.snapshot.accounts if self.snapshot else ()
-        return usage_label_width([*accounts, *self._codex_cards()])
+        return usage_label_width([
+            *accounts, *self._codex_cards(), *codex_views.proxy_cards(self.codex_view or {})])
 
     # -- theme --------------------------------------------------------------
 

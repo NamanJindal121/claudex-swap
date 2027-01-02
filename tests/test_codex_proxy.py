@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from datetime import UTC, datetime
 from unittest.mock import Mock
 
 import pytest
@@ -801,3 +802,126 @@ async def test_indistinguishable_proxy_logins_cannot_be_selected(set_up, tmp_pat
         await settle(pilot)
         assert set_up.selected == "b"
         assert not any("select?" in path for path, _ in set_up.requests)
+
+
+# --- usage from the proxy ----------------------------------------------------
+
+
+def known(*percents, age=0.0, minutes=(300, 10080), resets=None):
+    """The ``usage`` block of an account in the plugin's answer."""
+    def stamp(at):
+        return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return {"readAt": stamp(time.time() - age), "windows": [
+        {"usedPercent": percent, "windowMinutes": length, "resetsAt": resets and stamp(time.time() + resets)}
+        for percent, length in zip(percents, minutes)]}
+
+
+def percents(row):
+    return [window["usedPercent"] for window in row["usage"]["windows"]]
+
+
+def test_the_newer_reading_is_shown(store, set_up, monkeypatch):
+    views.snapshot()
+    set_up.accounts[0]["usage"] = known(50, 60, age=600)
+    set_up.accounts[1]["usage"] = known(42.5, 64, age=-5, resets=3600)  # the clocks differ a little
+    one, two = views.snapshot(reuse_s=60)["accounts"]
+    assert percents(one) == [10, 20]  # cswap's own is newer
+    assert percents(two) == [10, 20]  # the dashboard reuses the proxy's last answer for a while
+    monkeypatch.setattr(proxy, "_last", None)
+    one, two = views.snapshot(reuse_s=60)["accounts"]
+    assert percents(one) == [10, 20] and percents(two) == [42.5, 64]
+    assert two["usageAgeSeconds"] == 0
+    # Nothing of it is stored or used to switch by itself, and no extra request was made.
+    assert percents(views.snapshot(reuse_s=60, ask_proxy=False)["accounts"][1]) == [10, 20]
+    assert [path.rsplit("/")[-1] for path, _ in set_up.requests] == ["accounts"] * 2
+
+
+def test_windows_are_told_apart_by_their_length(store, set_up):
+    for account in set_up.accounts:
+        account["usage"] = known(64, 100, age=-5, minutes=(10080, 300), resets=3600)
+    row = views.snapshot(internal=True)["accounts"][0]
+    drawn = views.card(row).usage.last_good
+    assert drawn["seven_day"]["pct"] == 64 and drawn["five_hour"]["pct"] == 100
+    assert views.snapshot(usable_first=True)["accounts"][0]["usableAt"]
+    set_up.accounts[0]["usage"] = known(42.5, age=-5, minutes=(10080,))
+    assert set(views.card(views.snapshot(internal=True)["accounts"][0]).usage.last_good) == {"seven_day"}
+
+
+def test_a_passed_reset_is_not_called_a_limit(store, set_up):
+    set_up.accounts[0]["usage"] = known(100, 20, age=-5, resets=-60)
+    assert "usableAt" not in views.snapshot()["accounts"][0]
+    assert views.availability(views.snapshot(internal=True)["accounts"][0]).state == "usable"
+
+
+@pytest.mark.parametrize("state", ["login expired", "rate limited", "sign in again"])
+def test_the_proxy_helps_out_when_cswap_cannot_read(store, set_up, monkeypatch, state):
+    reading = {"state": state}
+    if state == "rate limited":
+        reading |= {"error": "http-429", "retryAfter": None}
+    monkeypatch.setattr(views, "_usage", lambda login: dict(reading))
+    set_up.accounts[1]["usage"] = known(42, 64)
+    lines = views.text(views.snapshot(internal=True)).splitlines()
+    lines = "\n".join(lines[lines.index(next(line for line in lines if "office" in line)):])
+    if state == "sign in again":  # still the first thing to know
+        assert "sign in again: cswap codex login 2" in lines and "last seen 64% used" in lines
+    else:
+        assert "42%" in lines and "64%" in lines and state not in lines
+    row = views.snapshot()["accounts"][1]
+    assert row["usage"]["state"] == state and row["lastGoodUsage"]["windows"][0]["usedPercent"] == 42
+    set_up.accounts[1]["usage"] = known(42, 64, age=600)
+    if state != "sign in again":
+        monkeypatch.setattr(proxy, "_last", None)
+        assert "last read 10m ago" in views.text(views.snapshot(internal=True))
+
+
+@pytest.mark.parametrize("change", [
+    lambda usage: None,
+    lambda usage: [],
+    lambda usage: usage | {"windows": []},
+    lambda usage: usage | {"windows": None},
+    lambda usage: usage | {"readAt": "yesterday"},
+    lambda usage: usage | {"readAt": "2027-01-02T10:00:00"},
+    lambda usage: known(90, 91, age=-3600),
+    lambda usage: known(101, 5),
+    lambda usage: known(True, 5),
+    lambda usage: known(9, 5, minutes=(300, 0)),
+    lambda usage: known(9, 5, minutes=(300, "300")),
+    lambda usage: usage | {"windows": [*usage["windows"], {"usedPercent": 1}]},
+])
+def test_unreadable_figures_are_ignored_on_their_own(store, set_up, change):
+    set_up.accounts[0]["usage"] = change(known(90, 91, age=-5))
+    set_up.accounts[1]["usage"] = known(42, 64, age=-5)
+    view = views.snapshot()
+    assert view["proxy"]["state"] == "ok"
+    assert [percents(row) for row in view["accounts"]] == [[10, 20], [42, 64]]
+
+
+def test_named_extra_limits_stay_while_they_are_current(store, set_up, monkeypatch):
+    extra = [{"name": "Spark", "usedPercent": 7, "seconds": 18000, "resetAt": None}]
+    monkeypatch.setattr(views, "fetch_usage", lambda login: used(10, 20, plan="pro", scoped=extra))
+    set_up.accounts[1]["usage"] = known(42, 64, age=-5)
+    row = views.snapshot()["accounts"][1]
+    assert row["usage"] == {"state": "ok", "windows": row["usage"]["windows"], "scoped": extra}
+    assert percents(row) == [42, 64] and row["plan"]["label"] == "Pro"
+
+
+@pytest.mark.asyncio
+async def test_an_account_only_on_the_proxy_gets_bars(store, set_up, tmp_path):
+    from claude_swap.tui.widgets import AccountsPanel, ProxyLine
+
+    set_up.add("x", "three", "other@example.test", usage=known(42, 64, resets=3600))
+    assert views.text(views.snapshot(internal=True)).split("only on the proxy")[1].count("%") == 2
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(100, 50)) as pilot:
+        await settle(pilot)
+        panel = app.screen.query_one(AccountsPanel).render().plain
+        assert "other@example.test   5h 42% · 7d 64% · only on the proxy" in panel
+        await pilot.press("s")
+        await settle(pilot)
+        line = app.screen.query_one(ProxyLine)
+        assert line.size.height == 3 and "42%" in line.render().plain
+        set_up.accounts[-1]["usage"] = None
+        app.request_refresh(full=True)
+        await settle(pilot)
+        assert line.size.height == 1 and "%" not in line.render().plain
