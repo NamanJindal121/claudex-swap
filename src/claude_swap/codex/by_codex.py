@@ -121,13 +121,6 @@ def _other_codex(home: Path, shared: bool, sessions: set[int]) -> bool:
     return False
 
 
-def _ask(server: activity._Server) -> dict:
-    """Codex renews a login that is due before it answers. The token is missing
-    from the answer if its renewal was refused for good."""
-    server.open()
-    return server.call("getAuthStatus", includeToken=True, refreshToken=False)
-
-
 def renew(login: Login, env: dict[str, str], sessions: set[int]) -> bool:
     """Ask Codex to renew ``login``, which it saves in auth.json. True if the login
     was refused for good. False says nothing: the file shows whether it was renewed."""
@@ -139,13 +132,13 @@ def renew(login: Login, env: dict[str, str], sessions: set[int]) -> bool:
     try:
         if shared:
             with activity._Server(until) as server:
-                token = _ask(server)["authToken"]
+                token = activity.auth_status(server)["authToken"]
             if token == login.access or Login.read(home) != login:
                 return False
             # The server has another login in memory, or this one was refused. Only a
             # Codex that has just read the file can tell which.
         with _OwnServer(until, env) as server:
-            answer = _ask(server)
+            answer = activity.auth_status(server)
         return answer["authMethod"] == "chatgpt" and answer["authToken"] is None
     except (OSError, ValueError, LookupError, TypeError, AttributeError, queue.Empty):
         return False
