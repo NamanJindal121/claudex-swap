@@ -51,17 +51,21 @@ class Activity:
 
 
 class _Server:
-    """One connection. Reads on a thread, so that no answer can block forever."""
+    """One connection, until the time ``until``. Reads on a thread, so that no answer
+    can block forever."""
 
-    def __init__(self) -> None:
-        self._proxy = subprocess.Popen(
-            ["codex", "app-server", "proxy"], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
-        self._until = time.monotonic() + _TIMEOUT_S
+    def __init__(self, until: float | None = None, env: dict[str, str] | None = None) -> None:
+        self._proxy = self._start(env)
+        self._until = until or time.monotonic() + _TIMEOUT_S
         self._id = 0
         self._inbox: queue.Queue = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
+
+    def _start(self, env: dict[str, str] | None) -> subprocess.Popen:
+        return subprocess.Popen(
+            ["codex", "app-server", "proxy"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+        )
 
     def __enter__(self) -> _Server:
         return self
@@ -75,6 +79,11 @@ class _Server:
         self._proxy.wait()
 
     def open(self) -> None:
+        self._connect()
+        self.call("initialize", clientInfo=_CLIENT, capabilities={"experimentalApi": True})
+        self._send({"method": "initialized"})
+
+    def _connect(self) -> None:
         key = base64.b64encode(os.urandom(16)).decode()
         self._write(
             "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -82,8 +91,6 @@ class _Server:
         )
         if self._next() is None:
             raise ValueError("no connection")
-        self.call("initialize", clientInfo=_CLIENT, capabilities={"experimentalApi": True})
-        self._send({"method": "initialized"})
 
     def call(self, method: str, **params) -> dict:
         self._id += 1
@@ -170,6 +177,10 @@ def _look(server: _Server) -> Activity:
     return Activity(*(tuple(dict.fromkeys(items)) for items in (replies, commands, failed)))
 
 
+def socket_path(home: Path) -> Path:
+    return home / "app-server-control" / "app-server-control.sock"
+
+
 def _no_listener(path: Path) -> bool:
     """Whether the socket is missing, or left over from a server that was killed."""
     if not os.path.lexists(path):
@@ -186,7 +197,7 @@ def _no_listener(path: Path) -> bool:
 
 def activity() -> Activity | None:
     """What Codex's server is doing, or None when none runs."""
-    if _no_listener(codex_home() / "app-server-control" / "app-server-control.sock"):
+    if _no_listener(socket_path(codex_home())):
         return None
     try:
         with _Server() as server:

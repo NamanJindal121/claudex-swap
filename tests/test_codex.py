@@ -18,12 +18,15 @@ from unittest.mock import Mock
 import pytest
 
 from claude_swap import cli
-from claude_swap.codex import CodexError, refresh, running, views
+from claude_swap.codex import CodexError, activity, by_codex, refresh, running, views
 from claude_swap.codex.auth import Login
 from claude_swap.codex.store import Store
 from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.fsutil import atomic_write_bytes
 from claude_swap.locking import FileLock
+
+
+REAL_RENEW = by_codex.renew
 
 
 def jwt(**claims):
@@ -54,6 +57,7 @@ def fake_codex(monkeypatch, popen):
 def store(temp_home, monkeypatch):
     monkeypatch.setattr("claude_swap.codex.daemon.running", lambda: False)
     monkeypatch.setattr("claude_swap.codex.store._RENEWAL_WAIT_S", 0.1)
+    monkeypatch.setattr(by_codex, "renew", lambda *_: False)  # never ask the real Codex
     home = temp_home / "codex-home"
     home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(home))
@@ -534,7 +538,7 @@ def test_expired_saved_login_is_renewed_once_and_saved(store, pair, server):
     assert store.switch("office").uid == pair[1].uid
 
 
-def test_login_in_use_is_left_to_codex(store, pair, server, monkeypatch):
+def test_login_in_use_is_never_renewed_by_cswap(store, pair, server, monkeypatch):
     live = store.home / "auth.json"
     assert states() == ["ok", "ok"]
     live.write_bytes(expired := chat("one", expires=0))
@@ -556,6 +560,188 @@ def test_login_in_use_is_left_to_codex(store, pair, server, monkeypatch):
     store.switch("office")
     assert Store().renew(seen) is None
     assert not server.grants
+
+
+FAKE_CODEX = """
+import json, os, sys, time
+mode, log, *args = sys.argv[1:]
+home = os.environ["CODEX_HOME"]
+def say(**message):
+    print(json.dumps(message), flush=True)
+def save():
+    os.replace(os.path.join(home, "renewed.json"), os.path.join(home, "auth.json"))
+asked = []
+for line in sys.stdin:
+    message = json.loads(line)
+    asked.append(message["method"])
+    if message["method"] == "initialize":
+        say(method="some/notification", params={})
+        say(id=message["id"], result={})
+    if message["method"] == "getAuthStatus":
+        assert message["params"] == {"includeToken": True, "refreshToken": False}
+        if mode == "renews":
+            save()
+        if mode == "too old":
+            say(id=message["id"], error={"code": -32600, "message": "unknown variant"})
+        elif mode != "late":
+            say(id=message["id"], result={"authMethod": "chatgpt", "authToken": None if mode == "refused" else "old"})
+if mode == "late":
+    time.sleep(1)
+    save()
+with open(log, "a") as file:
+    print(json.dumps([asked, args, "OPENAI_API_KEY" in os.environ]), file=file)
+"""
+
+
+@pytest.fixture
+def codex(store, pair, server, monkeypatch, tmp_path):
+    """The login in use has expired, and a stand-in runs instead of Codex's own server."""
+    fake = types.SimpleNamespace(mode="renews", starts=0, others={}, log=tmp_path / "log", ended=None)
+    (tmp_path / "codex.py").write_text(FAKE_CODEX)
+    (store.home / "auth.json").write_bytes(chat("one", expires=0))
+    (store.home / "renewed.json").write_bytes(chat("one", refresh="from-codex"))
+    start = subprocess.Popen
+
+    def popen(command, **kwargs):
+        assert command[:2] == ["codex", "app-server"]
+        if fake.mode == "missing":
+            raise FileNotFoundError
+        fake.starts += 1
+        fake.ended = start([sys.executable, str(tmp_path / "codex.py"), fake.mode, str(fake.log), *command[2:]], **kwargs)
+        return fake.ended
+
+    monkeypatch.setenv("OPENAI_API_KEY", "not-for-codex")
+    monkeypatch.setattr(by_codex.subprocess, "Popen", popen)
+    monkeypatch.setattr(by_codex, "_processes", lambda: {os.getpid(): (1, "python"), **fake.others})
+    monkeypatch.setattr(by_codex, "renew", REAL_RENEW)
+    return fake
+
+
+def test_codex_renews_the_expired_login_in_use(store, server, codex):
+    assert states() == states() == ["ok", "ok"]
+    assert codex.starts == 1 and not server.grants
+    assert json.loads((store.home / "auth.json").read_bytes())["tokens"]["refresh_token"] == "from-codex"
+    assert codex.ended.wait(10) == 0  # it was not killed, and ends when cswap is done
+    asked, args, has_key = json.loads(codex.log.read_text())
+    assert asked == ["initialize", "initialized", "getAuthStatus"] and not has_key
+    assert args == ["-c", 'cli_auth_credentials_store="file"']
+
+
+@pytest.mark.parametrize("mode", ["old", "too old", "missing"])
+def test_login_in_use_waits_when_codex_cannot_renew_it(store, codex, monkeypatch, mode):
+    codex.mode = mode
+    assert states() == states() == ["login expired", "ok"]
+    assert views.snapshot()["accounts"][0]["usage"]["note"] == "run codex to renew it"
+    assert codex.starts == (mode != "missing")  # not started again at every check
+    later = time.time() + 301
+    monkeypatch.setattr("claude_swap.codex.store.time.time", lambda: later)
+    codex.mode = "renews"
+    assert states() == ["ok", "ok"]
+
+
+def test_login_in_use_that_is_refused_needs_a_sign_in(store, codex):
+    codex.mode = "refused"
+    assert states() == states() == ["sign in again", "ok"]
+    assert codex.starts == 1
+    assert "sign in again: codex login" in views.text(views.snapshot(internal=True))
+    (store.home / "auth.json").write_bytes(chat("one", refresh="signed-in-again"))
+    assert states() == ["ok", "ok"]
+
+
+def test_late_renewal_is_picked_up_by_the_next_check(store, codex, monkeypatch):
+    codex.mode = "late"
+    monkeypatch.setattr(by_codex, "WAIT_S", 1)
+    assert states() == ["login expired", "ok"]
+    assert codex.ended.wait(10) == 0
+    assert states() == ["ok", "ok"] and codex.starts == 1
+
+
+def test_login_in_use_is_left_to_a_codex_that_is_open(store, codex):
+    codex.others = {50: (1, "codex")}
+    note = "your open Codex renews it with the next message"
+    assert views.snapshot()["accounts"][0]["usage"] == {"state": "login expired", "note": note}
+    assert views.snapshot(reuse_s=60)["accounts"][0]["usage"]["note"] == note
+    assert not codex.starts
+    codex.others = {}
+    assert states() == ["ok", "ok"]
+
+
+def test_codex_is_not_started_for_a_login_it_does_not_keep_in_the_file(store, codex):
+    (store.home / "config.toml").write_text('cli_auth_credentials_store = "keyring"')
+    by_codex_login = Login.read(store.home)
+    with pytest.raises(CodexError, match="file-backed"):
+        Store().renew(by_codex_login)
+    doc = json.loads(chat("one", expires=0))
+    del doc["tokens"]["refresh_token"]
+    (store.home / "config.toml").unlink()
+    (store.home / "auth.json").write_text(json.dumps(doc))
+    assert states() == ["login expired", "ok"] and not codex.starts
+
+
+@pytest.mark.parametrize("held, state, starts", [
+    ("same", "login expired", 0),     # it couldn't renew it now
+    ("renewed", "ok", 0),
+    ("refused", "sign in again", 1),  # asked once more, by a Codex that has just read the file
+    ("other", "ok", 1),               # a switch without a restart: it has the previous login
+])
+def test_shared_server_is_asked_first(store, codex, monkeypatch, held, state, starts):
+    login = Login.read(store.home)
+    codex.mode = "refused" if held == "refused" else "renews"
+
+    class Shared:
+        def __init__(self, until):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def open(self):
+            pass
+
+        def call(self, method, **_params):
+            if held == "renewed":
+                os.replace(store.home / "renewed.json", store.home / "auth.json")
+            return {"authMethod": "chatgpt", "authToken": {"same": login.access, "refused": None}.get(held, "another")}
+
+    monkeypatch.setattr(activity, "_no_listener", lambda path: False)
+    monkeypatch.setattr(activity, "_Server", Shared)
+    assert states() == [state, "ok"] and codex.starts == starts
+
+
+@pytest.mark.parametrize("processes, shared, other", [
+    ({}, False, False),
+    ({50: (1, "codex")}, False, True),
+    ({50: (1, "Codex.exe")}, False, True),
+    ({70: (1, "codex"), 71: (1, "codex")}, True, False),               # the server and its updater
+    ({70: (1, "codex")}, False, True),                                 # a server that is starting
+    ({70: (1, "codex"), 50: (1, "codex")}, True, True),
+    ({60: (1, "node"), 61: (60, "codex"), 62: (61, "codex-helper")}, False, False),  # cswap codex run
+    ({60: (1, "node"), 61: (2, "codex"), 2: (61, "sh")}, False, True),
+])
+def test_which_codex_may_use_the_login(store, monkeypatch, processes, shared, other):
+    folder = store.home / "app-server-daemon"
+    folder.mkdir()
+    (folder / "daemon.pid").write_text('{"pid": 70}')
+    (folder / "daemon-updater.pid").write_text('{"pid": 71}')
+    (folder / "app-server.pid").write_text("damaged")
+    monkeypatch.setattr(by_codex, "_processes", lambda: {os.getpid(): (1, "python"), **processes})
+    assert by_codex._other_codex(store.home, shared, {60}) is other
+
+
+@pytest.mark.parametrize("answer", [OSError, subprocess.TimeoutExpired("ps", 5), dict])
+def test_unknown_processes_count_as_an_open_codex(store, monkeypatch, answer):
+    monkeypatch.setattr(by_codex, "_processes", Mock(side_effect=answer))
+    assert by_codex._other_codex(store.home, False, set())
+
+
+def test_processes_are_listed_with_their_names():
+    processes = by_codex._processes()
+    assert "python" in processes[os.getpid()][1].lower()
+    if os.name != "nt":
+        assert processes[os.getpid()][0] == os.getppid()
 
 
 def test_renewal_blocks_a_switch_but_not_other_accounts(store, pair, server):

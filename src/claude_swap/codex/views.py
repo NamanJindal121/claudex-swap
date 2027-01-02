@@ -136,7 +136,16 @@ def _usage(login: Login) -> dict:
         return {"state": "renewed login not saved", "note": exc.note}
     except (ClaudeSwitchError, OSError):
         renewed = None  # in use or locked; its owner renews it
-    return fetch_usage(renewed) if renewed else reading
+    if renewed:
+        return fetch_usage(renewed)
+    return reading | {"note": _expired_note(store, login)}
+
+
+def _expired_note(store: Store, login: Login) -> str:
+    """What renews the login in use if cswap couldn't get that done."""
+    if store.is_left_to_codex(login):
+        return "your open Codex renews it with the next message"
+    return "run codex to renew it"
 
 
 def _outcome(reading: dict) -> FetchRecord:
@@ -181,9 +190,7 @@ def _next_check(reading: dict | None, now: float) -> float | None:
 def _show(row: dict, state: str, entry: UsageEntry, note: str | None = None) -> None:
     row["entry"] = entry
     row["usage"] = {"state": state}
-    if state == "login expired" and row["active"]:  # cswap never renews the login in use
-        note = "run codex to renew it"
-    if note:
+    if note and (row["active"] or state != "login expired"):
         row["usage"]["note"] = note
     if state == "ok":
         row["usage"] |= _limits(entry.last_good)
@@ -421,7 +428,7 @@ def _snapshot(status: bool, reuse_s: float, internal: bool) -> dict:
                 if not login or login.uid != account.uid or store.is_dead(login):
                     _show(row, "sign in again", entry)
                 elif not store.is_unsaved(login) and (state := _settled(entry, login, reuse_s)):
-                    _show(row, state, entry)
+                    _show(row, state, entry, _expired_note(store, login) if state == "login expired" else None)
                 else:
                     pending.append((row, login))
             if live and result["activeAccountNumber"] is None:
