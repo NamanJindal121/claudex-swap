@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -36,6 +37,7 @@ WAIT_S = 2.0
 _PATIENT_S = 15.0  # for a command that is only about the proxy
 # The dashboard redraws every few seconds and shows the last answer this long.
 _REUSE_S = 30.0
+_CLOCKS_DIFFER_S = 60
 NOT_SET_UP = "No proxy is set up. Run: cswap codex proxy --setup <address>"
 TOO_OLD = "The proxy's account-switch plugin can't switch by itself. Update it to v0.2.0 or newer."
 _NOTES = {
@@ -54,6 +56,39 @@ class ProxyError(CodexError):
 
 
 @dataclass(frozen=True)
+class Usage:
+    """The limits OpenAI named in its last answer to this account through the proxy."""
+
+    read_at: float
+    windows: list[dict]  # as ``views`` keeps them
+
+    @classmethod
+    def parse(cls, doc: object) -> Usage | None:
+        """None without figures, or if any of them can't be read. Plugins older than
+        v0.3.0 have none."""
+        try:
+            read_at = _epoch(doc["readAt"])
+            windows = []
+            for window in doc["windows"]:
+                used, minutes, reset = window["usedPercent"], window["windowMinutes"], window["resetsAt"]
+                if type(used) not in (float, int) or not 0 <= used <= 100 or type(minutes) is not int or minutes <= 0:
+                    return None
+                windows.append({"usedPercent": used, "seconds": minutes * 60,
+                                "resetAt": None if reset is None else int(_epoch(reset))})
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return None
+        # A time still to come would hide every later reading of cswap's own.
+        return cls(read_at, windows) if windows and read_at <= time.time() + _CLOCKS_DIFFER_S else None
+
+
+def _epoch(text: str) -> float:
+    at = datetime.fromisoformat(text)
+    if at.tzinfo is None:
+        raise ValueError
+    return at.timestamp()
+
+
+@dataclass(frozen=True)
 class ProxyAccount:
     id: str
     email: str
@@ -61,6 +96,7 @@ class ProxyAccount:
     plan: str
     status: str
     retry_at: str
+    usage: Usage | None = None
 
     @property
     def label(self) -> str:
@@ -103,7 +139,8 @@ class Accounts:
             raise ValueError
         accounts = tuple(
             ProxyAccount(row["id"], _shown(row["email"]), _shown(row["accountId"]),
-                         _shown(row.get("plan")), _shown(row["status"]), _shown(row.get("retryAt")))
+                         _shown(row.get("plan")), _shown(row["status"]), _shown(row.get("retryAt")),
+                         Usage.parse(row.get("usage")))
             for row in doc["accounts"])
         ids = {a.id for a in accounts}
         if len(ids) != len(accounts) or not all(_shown(i) for i in ids):
@@ -213,7 +250,7 @@ class Proxy:
             accounts = Accounts.parse(doc)
             # A misconfigured endpoint might echo its Authorization header.
             shown = [*accounts.accounts, *([accounts.last_move] if accounts.last_move else [])]
-            if any(self.key in value for part in shown for value in vars(part).values()):
+            if any(isinstance(value, str) and self.key in value for part in shown for value in vars(part).values()):
                 raise ValueError
             return accounts
         except (AttributeError, KeyError, TypeError, ValueError):

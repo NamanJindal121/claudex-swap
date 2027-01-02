@@ -360,12 +360,14 @@ def fitted_card_text(acc: AccountSnapshot, width: int, budget: int, **kwargs) ->
 
 
 def proxy_only_text(account: dict, palette: Palette) -> Text:
-    """The one line of an account that only the Codex proxy has."""
+    """The first line of an account that only the Codex proxy has."""
     text = Text(" -  ", style=palette.muted, no_wrap=True, overflow="ellipsis")
     text.append(account["email"], style=palette.foreground)
     if account["active"]:
         text.append("   ● proxy", style=palette.accent)
     text.append("   only on the proxy", style=palette.muted)
+    if account["card"] and (age := data.format_age(account["card"].usage.age_s)):
+        text.append(f"   {age}", style=palette.muted)
     return text
 
 
@@ -513,7 +515,12 @@ class AccountsPanel(Static):
             result.append("\nNo managed Codex accounts.", style="dim")
         for index, account in enumerate(view.get("proxyOnly", ()) if self._show_minis else ()):
             result.append("\n" if index else "\n\n")
-            result.append(proxy_only_text(account, palette.for_codex()))
+            if card := account["card"]:
+                result.append(mini_account_text(
+                    card, time.time(), palette=palette.for_codex(), show_tag=False))
+                result.append(" · only on the proxy", style=palette.muted)
+            else:
+                result.append(proxy_only_text(account, palette.for_codex()))
         return result
 
     def _claude_panel(self) -> Text:
@@ -662,7 +669,13 @@ class ProxyLine(Static):
         self.account = account
 
     def render(self) -> Text:
-        return proxy_only_text(self.account, Palette.from_theme(self.app.current_theme).for_codex())
+        palette = Palette.from_theme(self.app.current_theme).for_codex()
+        text = proxy_only_text(self.account, palette)
+        if card := self.account["card"]:
+            rows = account_card_text(card, self.size.width or 80, palette=palette,
+                                     label_width=self.app.usage_label_width())
+            text = Text("\n").join([text, *rows.split("\n")[1:]])
+        return text
 
 
 class ProxyItem(ListItem):
@@ -678,7 +691,7 @@ class ProxyItem(ListItem):
         self.account = account
         line = self.query_one(ProxyLine)
         line.account = account
-        line.refresh()
+        line.refresh(layout=True)
 
 
 class MenuItem(ListItem):

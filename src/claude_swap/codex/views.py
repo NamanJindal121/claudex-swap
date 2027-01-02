@@ -294,14 +294,17 @@ def snapshot(*, status: bool = False, reuse_s: float = 0, internal: bool = False
              usable_first: bool = False, ask_proxy: bool = True) -> dict:
     """The accounts and their usage, and which one the proxy uses if one is set up."""
     answer = proxy.ask(Store().root, reuse=reuse_s > 0) if ask_proxy and not status else None
-    result = _snapshot(status, reuse_s, internal, usable_first)
+    result = _snapshot(status, reuse_s, internal)
     if answer:
         mark_proxy(result, answer(), internal)
-    return result
+    if usable_first:
+        result["accounts"] = _by_availability(result["accounts"])
+    return _finish(result, internal, status)
 
 
 def mark_proxy(result: dict, answer: proxy.Answer, internal: bool) -> None:
-    """Add the proxy's side to the accounts. Without an answer it is unknown: None."""
+    """Add the proxy's side to the accounts, and its reading of their limits where that
+    is the newer one. Without an answer its side is unknown: None."""
     known, there = answer.state == "ok", answer.accounts
     matched = set()
     selected = None
@@ -312,7 +315,10 @@ def mark_proxy(result: dict, answer: proxy.Answer, internal: bool) -> None:
         row["proxyActive"] = (account is not None and account.id == there.selected) if known else None
         if row["proxyActive"]:
             selected = row["number"]
-        same = {a.id for a in there.accounts if a.is_same(row["email"], row["workspace"])}
+        logins = [a for a in there.accounts if a.is_same(row["email"], row["workspace"])]
+        if read := [a for a in logins if a.usage]:
+            _show_newer(row, max(read, key=lambda a: a.usage.read_at))
+        same = {a.id for a in logins}
         matched |= same
         numbers |= dict.fromkeys(same, row["number"])
         names |= dict.fromkeys(same, row["label"])
@@ -328,7 +334,40 @@ def mark_proxy(result: dict, answer: proxy.Answer, internal: bool) -> None:
         names |= {a.id: _proxy_label(a, others) for a in others}
         result["proxyAuto"] = proxy_auto(there, names)
         result["proxyOnly"] = [{"id": a.id, "email": _proxy_label(a, others), "active": a.id == there.selected,
-                                "identity": (a.email, a.workspace)} for a in others]
+                                "identity": (a.email, a.workspace),
+                                "card": _proxy_card(a, _proxy_label(a, others), a.id == there.selected)
+                                if a.usage else None} for a in others]
+
+
+def _entry(account: proxy.ProxyAccount) -> UsageEntry:
+    usage = account.usage
+    return UsageEntry(last_good={"windows": usage.windows, "plan": account.plan},
+                      fetched_at=usage.read_at, age_s=max(0.0, time.time() - usage.read_at))
+
+
+def _show_newer(row: dict, account: proxy.ProxyAccount) -> None:
+    """Show the proxy's reading if cswap's own is older. Both are of the same limits.
+    Only the display uses it: it isn't stored, and auto-switching never asks a proxy."""
+    own, theirs = row["entry"], _entry(account)
+    if own.fetched_at is not None and own.fetched_at >= theirs.fetched_at:
+        return
+    reading, current = theirs.last_good, row["usage"]["state"] == "ok"
+    if own.last_good:
+        # The proxy has no named extra limits. Keep cswap's while they are current.
+        reading = {k: v for k, v in own.last_good.items() if k != "scoped" or current} | {
+            "windows": reading["windows"]}
+    row["entry"] = replace(own, last_good=reading, fetched_at=theirs.fetched_at, age_s=theirs.age_s)
+    if current:
+        row["usage"] = {**row["usage"], "windows": reading["windows"]}
+
+
+def _proxy_card(account: proxy.ProxyAccount, label: str, active: bool) -> AccountSnapshot:
+    """An account that only the proxy has, for the views to draw its bars."""
+    entry = _entry(account)
+    return AccountSnapshot(
+        number="-", email=label, org_name="", org_uuid=account.workspace, is_active=False,
+        kind="oauth", switchable=False, proxy_active=active,
+        usage=replace(entry, last_good=_measurement(entry.last_good)))
 
 
 def _proxy_label(account: proxy.ProxyAccount, others: list[proxy.ProxyAccount]) -> str:
@@ -343,7 +382,7 @@ def _proxy_label(account: proxy.ProxyAccount, others: list[proxy.ProxyAccount]) 
     return f"{account.label} [{workspace[:size] or 'unknown'}]"
 
 
-def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) -> dict:
+def _snapshot(status: bool, reuse_s: float, internal: bool) -> dict:
     store = Store()
     result = {"schemaVersion": 1, "activeAccountNumber": None, "accounts": []}
     if not store.index.exists():
@@ -389,7 +428,7 @@ def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) 
                 result["error"] = "Live Codex login not managed. Run 'cswap codex add'."
     except (ClaudeSwitchError, OSError):
         result["error"] = "Cannot read Codex accounts. Check the store and retry."
-        return _finish(result, internal, status)
+        return result
     if result["activeAccountNumber"] and daemon.may_be_stale():
         result["warning"] = daemon.NOTE
     if pending:
@@ -397,9 +436,7 @@ def _snapshot(status: bool, reuse_s: float, internal: bool, usable_first: bool) 
             _ask(pending, cache, identities)
         except (ClaudeSwitchError, OSError):
             result["error"] = "Cannot save Codex usage. Check the store and retry."
-    if usable_first:
-        result["accounts"] = _by_availability(result["accounts"])
-    return _finish(result, internal, status)
+    return result
 
 
 def _finish(result: dict, internal: bool, status: bool) -> dict:
@@ -601,7 +638,12 @@ def card(row: dict) -> AccountSnapshot:
 
 def bar_blocks(view: dict) -> list[tuple[UsageEntry, float | None]]:
     """The accounts' usage as ``fit_usage_layout`` measures it."""
-    return [(card(row).usage, None) for row in view["accounts"]]
+    return [(acc.usage, None) for acc in (*map(card, view["accounts"]), *proxy_cards(view))]
+
+
+def proxy_cards(view: dict) -> list[AccountSnapshot]:
+    """The accounts that only the proxy has and whose limits it knows."""
+    return [other["card"] for other in view.get("proxyOnly", ()) if other["card"]]
 
 
 @printer.codex_accent()
@@ -665,4 +707,6 @@ def text(view: dict, *, status: bool = False, usable_first: bool = False,
             "-", other["email"], alias="", active=False, disabled=False, tag=None, plan=None,
             now=time.time(), layout=layout, proxy=other["active"],
         ) + printer.dimmed("  · only on the proxy")]
+        if other["card"]:
+            lines += [" " * indent + line for line in _usage_entry_lines(other["card"].usage, layout=layout)]
     return "\n".join(lines)
